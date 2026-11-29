@@ -17,16 +17,40 @@ func (s *logHandlerStub) WriteLog(context.Context, Log) error {
 	return nil
 }
 
-func (*logHandlerStub) ReadLogsPaginated(context.Context, Identity, int, LogCursor) ([]Log, error) {
+func (*logHandlerStub) ReadLogsPaginated(context.Context, StreamRef, int, LogCursor) ([]Log, error) {
 	return nil, nil
 }
 
-func (*logHandlerStub) DeleteLog(context.Context, uuid.UUID, uuid.UUID) error {
+func (*logHandlerStub) ReadLogsAfter(context.Context, StreamRef, LogCursor, int) ([]Log, error) {
+	return nil, nil
+}
+
+func (*logHandlerStub) StreamActive(context.Context, StreamRef) (bool, error) {
+	return true, nil
+}
+
+func (*logHandlerStub) DeleteLog(context.Context, uuid.UUID, StreamRef) error {
 	return nil
 }
 
-func (*logHandlerStub) DeleteLogsByAccountID(context.Context, uuid.UUID) error {
+func (*logHandlerStub) DeleteLogsByStream(context.Context, StreamRef) error {
 	return nil
+}
+
+func TestIngestRejectsMissingKeyID(t *testing.T) {
+	logs := &logHandlerStub{}
+	err := New(logs).Ingest(t.Context(), Identity{AccountID: uuid.NewString(), StreamID: uuid.New()}, "message")
+	if err != ErrUnauthorized || logs.writeCalled {
+		t.Fatalf("error = %v, write called = %v", err, logs.writeCalled)
+	}
+}
+
+func TestIngestRejectsMissingStreamID(t *testing.T) {
+	logs := &logHandlerStub{}
+	err := New(logs).Ingest(t.Context(), Identity{AccountID: uuid.NewString(), KeyID: uuid.New()}, "message")
+	if err != ErrUnauthorized || logs.writeCalled {
+		t.Fatalf("error = %v, write called = %v", err, logs.writeCalled)
+	}
 }
 
 func TestIngestRejectsNonUUIDAccountID(t *testing.T) {
@@ -47,7 +71,7 @@ func TestPaginatedEgressRejectsNonUUIDAccountID(t *testing.T) {
 
 	_, _, err := service.PaginatedEgress(
 		context.Background(),
-		Identity{AccountID: "account-123"},
+		StreamRef{AccountID: "account-123", StreamID: uuid.New()},
 		10,
 		LogCursor{CreatedAt: time.Now()},
 	)

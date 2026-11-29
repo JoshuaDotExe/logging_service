@@ -25,11 +25,99 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestLogEndpointsShareLogsPerStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	pool := newAPIKeyTestPool(t, ctx)
+	applyAllTestMigrations(t, ctx, pool)
+	store := New(pool)
+	accountID := uuid.NewString()
+	streamA, streamB := insertTestStream(t, ctx, pool, accountID), insertTestStream(t, ctx, pool, accountID)
+	for raw, streamID := range map[string]uuid.UUID{"key-a1": streamA, "key-a2": streamA, "key-b": streamB} {
+		hash := sha256.Sum256([]byte(raw))
+		key := APIKeyEntry{
+			AccountID: accountID, StreamID: streamID, Key: hex.EncodeToString(hash[:]),
+			CreatedAt: time.Now().UTC(), Exp: time.Now().Add(time.Hour).Unix(),
+			Scopes: []string{"read", "write", "delete"},
+		}
+		if err := store.StoreAPIKey(ctx, &key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	authoriserServer := httptest.NewServer(authoriserapi.NewRouter(authoriser.NewService(store), logger))
+	defer authoriserServer.Close()
+	client, err := authoriser.NewClient(authoriserServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := logapi.NewRouter(logservice.New(store), client, logger)
+	request := func(method, path, key, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("X-API-Key", key)
+		req.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		return response
+	}
+	for _, key := range []string{"key-a1", "key-a2", "key-b"} {
+		if response := request(http.MethodPost, "/logs", key, `{"log":"`+key+`"}`); response.Code != http.StatusCreated {
+			t.Fatalf("write %s: %d %s", key, response.Code, response.Body.String())
+		}
+	}
+	read := func(key string) []logservice.Log {
+		t.Helper()
+		response := request(http.MethodGet, "/logs", key, "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("read %s: %d %s", key, response.Code, response.Body.String())
+		}
+		var body struct {
+			Logs []logservice.Log `json:"logs"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body.Logs
+	}
+	messages := func(logs []logservice.Log) []string {
+		var out []string
+		for _, entry := range logs {
+			out = append(out, entry.Log)
+		}
+		slices.Sort(out)
+		return out
+	}
+	logsA1, logsA2, logsB := read("key-a1"), read("key-a2"), read("key-b")
+	if !slices.Equal(messages(logsA1), []string{"key-a1", "key-a2"}) || !slices.Equal(messages(logsA2), []string{"key-a1", "key-a2"}) ||
+		!slices.Equal(messages(logsB), []string{"key-b"}) {
+		t.Fatalf("stream A logs = %+v / %+v, stream B logs = %+v", logsA1, logsA2, logsB)
+	}
+	if response := request(http.MethodDelete, "/log?log_id="+logsA1[0].ID.String(), "key-b", ""); response.Code == http.StatusNoContent {
+		t.Fatal("a key on stream B deleted a log on stream A")
+	}
+	if response := request(http.MethodDelete, "/logs/account", "key-b", ""); response.Code != http.StatusNoContent {
+		t.Fatalf("bulk delete stream B: %d %s", response.Code, response.Body.String())
+	}
+	if got := read("key-a1"); len(got) != 2 {
+		t.Fatalf("stream A logs after stream B deletion = %+v", got)
+	}
+	if got := read("key-b"); len(got) != 0 {
+		t.Fatalf("stream B logs after deletion = %+v", got)
+	}
+	if response := request(http.MethodDelete, "/logs", "key-a2", ""); response.Code != http.StatusNoContent {
+		t.Fatalf("bulk delete through a sibling key: %d %s", response.Code, response.Body.String())
+	}
+	if got := read("key-a1"); len(got) != 0 {
+		t.Fatalf("stream A logs after sibling bulk deletion = %+v", got)
+	}
+}
+
 func TestLogKeyManagerIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	pool := newAPIKeyTestPool(t, ctx)
-	applyTestMigration(t, ctx, pool, "000001_create_logs.up.sql")
+	applyAllTestMigrations(t, ctx, pool)
 	store := New(pool)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	signer, tokenVerifier := newAccountTokenKeys(t)
@@ -81,10 +169,29 @@ func TestLogKeyManagerIntegration(t *testing.T) {
 		}
 		return request(method, manager.URL+path, body, "Authorization", "Bearer "+token.AccessToken)
 	}
+	streamIDs := map[uuid.UUID]uuid.UUID{}
+	streamFor := func(accountID uuid.UUID) uuid.UUID {
+		t.Helper()
+		if id, ok := streamIDs[accountID]; ok {
+			return id
+		}
+		useAccount(accountID)
+		status, data := manage(http.MethodPost, "/stream", `{"name":"integration"}`)
+		if status != http.StatusCreated {
+			t.Fatalf("create stream status = %d: %s", status, data)
+		}
+		var stream logkeymanager.Stream
+		if err := json.Unmarshal(data, &stream); err != nil || stream.ID == uuid.Nil {
+			t.Fatalf("invalid stream response: %s (%v)", data, err)
+		}
+		streamIDs[accountID] = stream.ID
+		return stream.ID
+	}
 	create := func(accountID uuid.UUID, scopes []string) logkeymanager.CreatedLogKey {
 		t.Helper()
+		streamID := streamFor(accountID)
 		useAccount(accountID)
-		body := map[string]any{"account_id": accountID.String()}
+		body := map[string]any{"account_id": accountID.String(), "stream_id": streamID.String(), "name": "integration key"}
 		if scopes != nil {
 			body["scopes"] = scopes
 		}
@@ -101,6 +208,7 @@ func TestLogKeyManagerIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		if key.ID == uuid.Nil || key.AccountID != accountID.String() || key.APIKey == "" ||
+			key.StreamID != streamID || key.Name != "integration key" ||
 			!key.ExpiresAt.Equal(key.CreatedAt.Add(30*24*time.Hour)) {
 			t.Fatalf("invalid created key metadata: %+v", key.LogKey)
 		}
@@ -159,7 +267,7 @@ func TestLogKeyManagerIntegration(t *testing.T) {
 	write := func(key string) int {
 		t.Helper()
 		status, _ := request(http.MethodPost, logs.URL+"/logs",
-			`{"message":"keymanager integration","account_id":"attacker"}`, "X-API-Key", key)
+			`{"log":"keymanager integration","account_id":"attacker"}`, "X-API-Key", key)
 		return status
 	}
 
@@ -183,7 +291,8 @@ func TestLogKeyManagerIntegration(t *testing.T) {
 		t.Fatalf("unexpected active metadata: %+v", active)
 	}
 	verified, err := client.VerifyAPIKey(ctx, defaultKey.APIKey)
-	if err != nil || verified.AccountID != accountA.String() || !slices.Equal(verified.Scopes, []string{"write"}) {
+	if err != nil || verified.AccountID != accountA.String() || verified.KeyID != defaultKey.ID ||
+		verified.StreamID != defaultKey.StreamID || !slices.Equal(verified.Scopes, []string{"write"}) {
 		t.Fatalf("authoriser credentials = %+v, error = %v", verified, err)
 	}
 	if status := write(defaultKey.APIKey); status != http.StatusCreated {

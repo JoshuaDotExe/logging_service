@@ -1,0 +1,5 @@
+BEGIN;
+
+ALTER TABLE logs RENAME COLUMN message TO log;
+
+COMMIT;

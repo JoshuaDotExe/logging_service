@@ -10,3 +10,5 @@ deploy
 *.tfstate*
 *.tfvars
 .tmp-*
+**/node_modules
+**/dist

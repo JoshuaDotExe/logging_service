@@ -24,6 +24,8 @@ func NewHandler(service *logkeymanager.Service, logger *slog.Logger) *Handler {
 
 type createLogKeyRequest struct {
 	AccountID string          `json:"account_id"`
+	StreamID  string          `json:"stream_id"`
+	Name      string          `json:"name"`
 	Scopes    json.RawMessage `json:"scopes"`
 }
 
@@ -45,6 +47,11 @@ func (h *Handler) CreateLogKey(c *gin.Context) {
 			return
 		}
 	}
+	streamID, err := uuid.Parse(request.StreamID)
+	if err != nil || streamID == uuid.Nil {
+		h.respondError(c, logkeymanager.ErrInvalidStreamID)
+		return
+	}
 	var scopes []string
 	if request.Scopes != nil {
 		if err := json.Unmarshal(request.Scopes, &scopes); err != nil || scopes == nil {
@@ -52,7 +59,11 @@ func (h *Handler) CreateLogKey(c *gin.Context) {
 			return
 		}
 	}
-	key, err := h.service.CreateLogKey(c.Request.Context(), accountID, scopes)
+	key, err := h.service.CreateLogKey(c.Request.Context(), accountID, logkeymanager.NewLogKey{
+		StreamID: streamID,
+		Name:     request.Name,
+		Scopes:   scopes,
+	})
 	if err != nil {
 		h.respondError(c, err)
 		return
@@ -132,6 +143,14 @@ func (h *Handler) respondError(c *gin.Context, err error) {
 		status, message = http.StatusBadRequest, "invalid account_id"
 	case errors.Is(err, logkeymanager.ErrInvalidKeyID):
 		status, message = http.StatusBadRequest, "invalid key id"
+	case errors.Is(err, logkeymanager.ErrInvalidStreamID):
+		status, message = http.StatusBadRequest, "invalid stream_id"
+	case errors.Is(err, logkeymanager.ErrInvalidName):
+		status, message = http.StatusBadRequest, "name must be at most 100 characters, and a stream name is required"
+	case errors.Is(err, logkeymanager.ErrInvalidDescription):
+		status, message = http.StatusBadRequest, "description must be at most 500 characters"
+	case errors.Is(err, logkeymanager.ErrStreamNotFound):
+		status, message = http.StatusNotFound, "log stream not found"
 	case errors.Is(err, logkeymanager.ErrInvalidScopes):
 		status, message = http.StatusBadRequest, "scopes must contain read, write, or delete without duplicates"
 	case errors.Is(err, logkeymanager.ErrKeyNotFound):

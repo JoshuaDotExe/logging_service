@@ -8,6 +8,7 @@ import (
 
 	"logging-service/internal/authoriser"
 	"logging-service/internal/logservice"
+	"logging-service/internal/tokenhandler"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -16,11 +17,14 @@ import (
 type Handlers struct {
 	service    *logservice.Service
 	authorizer authoriser.Authorizer
+	accounts   tokenhandler.AccountReader
+	followers  *followerLimiter
+	interval   time.Duration
 	logger     *slog.Logger
 }
 
 type ingestRequest struct {
-	Message string `json:"message" binding:"required"`
+	Log string `json:"log" binding:"required"`
 }
 
 type egressRequest struct {
@@ -53,11 +57,10 @@ func (h *Handlers) ingest(c *gin.Context) {
 		)
 		return
 	}
-
 	if err := h.service.Ingest(
 		c.Request.Context(),
 		identity,
-		body.Message,
+		body.Log,
 	); err != nil {
 		h.respondError(c, err)
 		return
@@ -74,12 +77,15 @@ func (h *Handlers) respondError(c *gin.Context, err error) {
 	case errors.Is(err, logservice.ErrUnauthorized):
 		status = http.StatusUnauthorized
 		message = "invalid API key"
-	case errors.Is(err, logservice.ErrInvalidMessage):
+	case errors.Is(err, logservice.ErrInvalidLog):
 		status = http.StatusBadRequest
-		message = "invalid log message"
+		message = "invalid log"
 	case errors.Is(err, logservice.ErrInvalidCursor):
 		status = http.StatusBadRequest
 		message = "invalid cursor"
+	case errors.Is(err, logservice.ErrStreamNotFound):
+		status = http.StatusNotFound
+		message = "stream not found"
 	default:
 		h.logger.Error("ingestion request failed", "error", err)
 	}
@@ -98,6 +104,37 @@ func (h *Handlers) getLogs(c *gin.Context) {
 		)
 		return
 	}
+	h.paginateLogs(c, identity.Stream())
+}
+
+// getStreamLogs lets a logged-in account read the logs of a stream it owns.
+func (h *Handlers) getStreamLogs(c *gin.Context) {
+	stream, ok := h.accountStream(c)
+	if !ok {
+		return
+	}
+	h.paginateLogs(c, stream)
+}
+
+// accountStream resolves the :id stream for the authenticated account. A
+// stream the account does not own is reported as not found.
+func (h *Handlers) accountStream(c *gin.Context) (logservice.StreamRef, bool) {
+	streamID, err := uuid.Parse(c.Param("id"))
+	if err != nil || streamID == uuid.Nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid stream id"})
+		return logservice.StreamRef{}, false
+	}
+	stream, err := h.service.AccountStream(
+		c.Request.Context(), tokenhandler.CurrentAccount(c).ID, streamID,
+	)
+	if err != nil {
+		h.respondError(c, err)
+		return logservice.StreamRef{}, false
+	}
+	return stream, true
+}
+
+func (h *Handlers) paginateLogs(c *gin.Context, stream logservice.StreamRef) {
 	var req egressRequest
 	if err := c.ShouldBindQuery(&req); err != nil {
 		c.AbortWithStatusJSON(
@@ -147,7 +184,7 @@ func (h *Handlers) getLogs(c *gin.Context) {
 
 	logs, nextPage, err := h.service.PaginatedEgress(
 		c.Request.Context(),
-		identity,
+		stream,
 		limit,
 		cursor,
 	)
@@ -186,8 +223,6 @@ func (h *Handlers) deleteLog(c *gin.Context) {
 		)
 		return
 	}
-	accountID := uuid.MustParse(identity.AccountID)
-
 	logID, err := uuid.Parse(req.LogID)
 	if err != nil {
 		c.AbortWithStatusJSON(
@@ -197,7 +232,7 @@ func (h *Handlers) deleteLog(c *gin.Context) {
 		return
 	}
 
-	err = h.service.DeleteLog(c.Request.Context(), logID, accountID)
+	err = h.service.DeleteLog(c.Request.Context(), logID, identity)
 	if err != nil {
 		h.respondError(c, err)
 		return
@@ -206,7 +241,7 @@ func (h *Handlers) deleteLog(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-func (h *Handlers) deleteLogsByAccountID(c *gin.Context) {
+func (h *Handlers) deleteLogsByStream(c *gin.Context) {
 	value, exists := c.Get(identityContextKey)
 	identity, valid := value.(logservice.Identity)
 	if !exists || !valid {
@@ -218,7 +253,7 @@ func (h *Handlers) deleteLogsByAccountID(c *gin.Context) {
 		return
 	}
 
-	err := h.service.DeleteLogsByAccountID(c.Request.Context(), uuid.MustParse(identity.AccountID))
+	err := h.service.DeleteLogsByStream(c.Request.Context(), identity)
 	if err != nil {
 		h.respondError(c, err)
 		return

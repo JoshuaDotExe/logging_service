@@ -34,8 +34,17 @@ func (h *Handlers) requireAuthorization(scope authoriser.Scope) gin.HandlerFunc 
 			c.AbortWithStatusJSON(http.StatusBadGateway, gin.H{"error": "invalid authorization response"})
 			return
 		}
+		if decision.KeyID == uuid.Nil || decision.StreamID == uuid.Nil {
+			h.logger.Error("authoriser returned invalid key or stream ID")
+			c.AbortWithStatusJSON(http.StatusBadGateway, gin.H{"error": "invalid authorization response"})
+			return
+		}
 
-		c.Set(identityContextKey, logservice.Identity{AccountID: accountID.String()})
+		c.Set(identityContextKey, logservice.Identity{
+			AccountID: accountID.String(),
+			KeyID:     decision.KeyID,
+			StreamID:  decision.StreamID,
+		})
 		c.Next()
 	}
 }

@@ -31,18 +31,18 @@ func TestCreateAccount(t *testing.T) {
 
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Post(
-		strings.TrimRight(baseURL, "/")+"/account",
+		strings.TrimRight(baseURL, "/")+"/api/account",
 		"application/json",
 		bytes.NewReader(payload),
 	)
 	if err != nil {
-		t.Fatalf("POST /account: %v", err)
+		t.Fatalf("POST /api/account: %v", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusCreated {
 		body, _ := io.ReadAll(resp.Body)
-		t.Fatalf("POST /account status = %d, want %d; body: %s",
+		t.Fatalf("POST /api/account status = %d, want %d; body: %s",
 			resp.StatusCode, http.StatusCreated, body)
 	}
 }

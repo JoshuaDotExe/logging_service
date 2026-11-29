@@ -9,13 +9,17 @@ import (
 type LogEntry struct {
 	ID        uuid.UUID
 	AccountID string
-	Message   string
+	KeyID     uuid.UUID
+	StreamID  uuid.UUID
+	Log       string
 	CreatedAt time.Time
 }
 
 type APIKeyEntry struct {
 	ID              uuid.UUID
 	AccountID       string
+	StreamID        uuid.UUID
+	Name            string
 	Key             string
 	Scopes          []string
 	CreatedAt       time.Time

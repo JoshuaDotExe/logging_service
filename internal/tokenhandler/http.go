@@ -35,10 +35,28 @@ type TokenVerifier interface {
 	Verify(string) (uuid.UUID, error)
 }
 
+// ExpiringTokenVerifier is implemented by verifiers that can report token
+// expiry. RequireAccount then exposes it through CurrentTokenExpiry.
+type ExpiringTokenVerifier interface {
+	VerifyWithExpiry(string) (uuid.UUID, time.Time, error)
+}
+
 const accountContextKey = "authenticated-account"
+const tokenExpiryContextKey = "authenticated-token-expiry"
 
 func CurrentAccount(c *gin.Context) Account {
 	return c.MustGet(accountContextKey).(Account)
+}
+
+// CurrentTokenExpiry returns when the authenticated token expires, if the
+// verifier reports it.
+func CurrentTokenExpiry(c *gin.Context) (time.Time, bool) {
+	expiry, ok := c.Get(tokenExpiryContextKey)
+	if !ok {
+		return time.Time{}, false
+	}
+	value, ok := expiry.(time.Time)
+	return value, ok
 }
 
 func RequireAccount(verifier TokenVerifier, accounts AccountReader, logger *slog.Logger) gin.HandlerFunc {
@@ -48,7 +66,14 @@ func RequireAccount(verifier TokenVerifier, accounts AccountReader, logger *slog
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "bearer token required"})
 			return
 		}
-		id, err := verifier.Verify(parts[1])
+		var id uuid.UUID
+		var expiry time.Time
+		var err error
+		if expiring, ok := verifier.(ExpiringTokenVerifier); ok {
+			id, expiry, err = expiring.VerifyWithExpiry(parts[1])
+		} else {
+			id, err = verifier.Verify(parts[1])
+		}
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid access token"})
 			return
@@ -64,6 +89,9 @@ func RequireAccount(verifier TokenVerifier, accounts AccountReader, logger *slog
 			return
 		}
 		c.Set(accountContextKey, account)
+		if !expiry.IsZero() {
+			c.Set(tokenExpiryContextKey, expiry)
+		}
 		c.Next()
 	}
 }

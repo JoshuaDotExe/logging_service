@@ -89,17 +89,24 @@ func NewVerifier(path, issuer, audience string) (*Verifier, error) {
 }
 
 func (v *Verifier) Verify(raw string) (uuid.UUID, error) {
+	id, _, err := v.VerifyWithExpiry(raw)
+	return id, err
+}
+
+// VerifyWithExpiry also returns when the token expires, so long-lived
+// responses can end with the token.
+func (v *Verifier) VerifyWithExpiry(raw string) (uuid.UUID, time.Time, error) {
 	claims := &jwt.RegisteredClaims{}
 	token, err := jwt.ParseWithClaims(raw, claims, func(_ *jwt.Token) (interface{}, error) {
 		return v.key, nil
 	}, jwt.WithValidMethods([]string{"EdDSA"}), jwt.WithIssuer(v.issuer),
 		jwt.WithAudience(v.audience), jwt.WithExpirationRequired(), jwt.WithIssuedAt())
-	if err != nil || !token.Valid || claims.IssuedAt == nil {
-		return uuid.Nil, ErrInvalidToken
+	if err != nil || !token.Valid || claims.IssuedAt == nil || claims.ExpiresAt == nil {
+		return uuid.Nil, time.Time{}, ErrInvalidToken
 	}
 	id, err := uuid.Parse(claims.Subject)
 	if err != nil || id == uuid.Nil {
-		return uuid.Nil, ErrInvalidToken
+		return uuid.Nil, time.Time{}, ErrInvalidToken
 	}
-	return id, nil
+	return id, claims.ExpiresAt.Time, nil
 }

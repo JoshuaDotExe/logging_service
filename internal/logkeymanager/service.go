@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"logging-service/internal/authoriser"
 
@@ -16,15 +18,27 @@ import (
 )
 
 var (
-	ErrInvalidAccountID = errors.New("invalid account ID")
-	ErrInvalidKeyID     = errors.New("invalid key ID")
-	ErrInvalidScopes    = errors.New("invalid scopes")
-	ErrKeyNotFound      = errors.New("log key not found")
+	ErrInvalidAccountID   = errors.New("invalid account ID")
+	ErrInvalidKeyID       = errors.New("invalid key ID")
+	ErrInvalidStreamID    = errors.New("invalid stream ID")
+	ErrInvalidScopes      = errors.New("invalid scopes")
+	ErrInvalidName        = errors.New("invalid name")
+	ErrInvalidDescription = errors.New("invalid description")
+	ErrKeyNotFound        = errors.New("log key not found")
+	ErrStreamNotFound     = errors.New("log stream not found")
 )
 
+const (
+	maxNameLength        = 100
+	maxDescriptionLength = 500
+)
+
+// LogKey is the metadata of an API key. It never contains the secret.
 type LogKey struct {
 	ID              uuid.UUID  `json:"id"`
 	AccountID       string     `json:"account_id"`
+	StreamID        uuid.UUID  `json:"stream_id"`
+	Name            string     `json:"name"`
 	Scopes          []string   `json:"scopes"`
 	CreatedAt       time.Time  `json:"created_at"`
 	ExpiresAt       time.Time  `json:"expires_at"`
@@ -40,11 +54,24 @@ type CreatedLogKey struct {
 	APIKey string `json:"api_key"`
 }
 
+// NewLogKey describes a key to create. The key opens exactly one stream.
+type NewLogKey struct {
+	StreamID uuid.UUID
+	Name     string
+	Scopes   []string
+}
+
 type LogKeyStore interface {
 	CreateLogKey(ctx context.Context, entry LogKey, keyHash string) (LogKey, error)
 	GetLogKeysByAccountID(ctx context.Context, accountID uuid.UUID) ([]LogKey, error)
+	GetLogKeysByStreamID(ctx context.Context, accountID, streamID uuid.UUID) ([]LogKey, error)
 	GetLogKeyByID(ctx context.Context, id uuid.UUID) (LogKey, error)
 	SoftDeleteLogKey(ctx context.Context, id uuid.UUID) error
+
+	CreateStream(ctx context.Context, stream Stream) (Stream, error)
+	GetStreamsByAccountID(ctx context.Context, accountID uuid.UUID) ([]Stream, error)
+	GetStream(ctx context.Context, accountID, id uuid.UUID) (Stream, error)
+	SoftDeleteStream(ctx context.Context, accountID, id uuid.UUID) error
 }
 
 type Service struct {
@@ -55,10 +82,18 @@ func NewService(store LogKeyStore) *Service {
 	return &Service{store: store}
 }
 
-func (s *Service) CreateLogKey(ctx context.Context, accountID uuid.UUID, scopes []string) (CreatedLogKey, error) {
+func (s *Service) CreateLogKey(ctx context.Context, accountID uuid.UUID, input NewLogKey) (CreatedLogKey, error) {
 	if accountID == uuid.Nil {
 		return CreatedLogKey{}, ErrInvalidAccountID
 	}
+	if input.StreamID == uuid.Nil {
+		return CreatedLogKey{}, ErrInvalidStreamID
+	}
+	name := strings.TrimSpace(input.Name)
+	if utf8.RuneCountInString(name) > maxNameLength {
+		return CreatedLogKey{}, ErrInvalidName
+	}
+	scopes := input.Scopes
 	if scopes == nil {
 		scopes = []string{string(authoriser.ScopeWrite)}
 	}
@@ -84,6 +119,8 @@ func (s *Service) CreateLogKey(ctx context.Context, accountID uuid.UUID, scopes 
 	now := time.Now().UTC().Truncate(time.Second)
 	entry, err := s.store.CreateLogKey(ctx, LogKey{
 		AccountID:       accountID.String(),
+		StreamID:        input.StreamID,
+		Name:            name,
 		Scopes:          append([]string{}, scopes...),
 		CreatedAt:       now,
 		ExpiresAt:       now.Add(30 * 24 * time.Hour),
@@ -103,6 +140,26 @@ func (s *Service) GetLogKeysByAccountID(ctx context.Context, accountID uuid.UUID
 	keys, err := s.store.GetLogKeysByAccountID(ctx, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("get account log keys: %w", err)
+	}
+	if keys == nil {
+		keys = []LogKey{}
+	}
+	return keys, nil
+}
+
+func (s *Service) GetLogKeysByStreamID(ctx context.Context, accountID, streamID uuid.UUID) ([]LogKey, error) {
+	if accountID == uuid.Nil {
+		return nil, ErrInvalidAccountID
+	}
+	if streamID == uuid.Nil {
+		return nil, ErrInvalidStreamID
+	}
+	if _, err := s.store.GetStream(ctx, accountID, streamID); err != nil {
+		return nil, fmt.Errorf("get log stream: %w", err)
+	}
+	keys, err := s.store.GetLogKeysByStreamID(ctx, accountID, streamID)
+	if err != nil {
+		return nil, fmt.Errorf("get stream log keys: %w", err)
 	}
 	if keys == nil {
 		keys = []LogKey{}

@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"logging-service/internal/authoriser"
+
+	"github.com/google/uuid"
 )
 
 type readerStub struct {
@@ -27,6 +29,8 @@ func (s *readerStub) GetAPIKeyCredentials(context.Context, string) (authoriser.C
 }
 
 func TestVerifyAPIKeyEndpoint(t *testing.T) {
+	keyID := uuid.New()
+	streamID := uuid.New()
 	for _, tt := range []struct {
 		name       string
 		body       string
@@ -44,7 +48,7 @@ func TestVerifyAPIKeyEndpoint(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			reader := &readerStub{
-				credentials: authoriser.Credentials{AccountID: "account", Scopes: []string{"read", "write"}},
+				credentials: authoriser.Credentials{AccountID: "account", KeyID: keyID, StreamID: streamID, Scopes: []string{"read", "write"}},
 				err:         tt.err,
 			}
 			router := NewRouter(authoriser.NewService(reader), slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -64,7 +68,7 @@ func TestVerifyAPIKeyEndpoint(t *testing.T) {
 				if err := json.Unmarshal(response.Body.Bytes(), &key); err != nil {
 					t.Fatal(err)
 				}
-				if key.Key != "log_key" || key.AccountID != "account" ||
+				if key.Key != "log_key" || key.AccountID != "account" || key.KeyID != keyID || key.StreamID != streamID ||
 					!reflect.DeepEqual(key.Scopes, []string{"read", "write"}) {
 					t.Fatalf("unexpected credentials: %+v", key)
 				}

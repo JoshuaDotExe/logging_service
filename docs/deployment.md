@@ -18,7 +18,7 @@ terraform.yml  ── Terraform (state in an OCI ─►  VCN, public subnet, NSG
 build.yml (manual release tag)
   release → verify a published release and resolve its commit on main
   ci      → Go tests, shellcheck, Compose + nginx config validation
-  images  → 6 arm64 images → ghcr.io/<owner>/<repo>/<service>:<sha>
+  images  → 7 arm64 images → ghcr.io/<owner>/<repo>/<service>:<sha>
   manifest → record image digests on the GitHub Release
 
 deploy.yml (manual release tag)
@@ -217,7 +217,7 @@ for it.
    notes, and publish the release. A release is a version record, not a deployment.
 3. Go to **Actions → Build release → Run workflow**, select `main`, enter the
    release tag in **release_version**, and run it. Wait for the build to succeed.
-   The workflow runs CI, builds and publishes the six arm64 images on native ARM runners, and
+   The workflow runs CI, builds and publishes the seven arm64 images on native ARM runners, and
    attaches `image-manifest.json` containing their digests to the release. The tag must
    contain only letters, digits, underscores, dots or hyphens, start with a
    letter, digit or underscore, and be at most 128 characters.
@@ -232,7 +232,7 @@ a new release from an updated `main`. Each workflow resolves the tag to a commit
 Deploy rejects a manifest whose release, repository or commit does not match.
 The deployment workflow does the following:
 
-1. Validates the release manifest and checks that all six images are available.
+1. Validates the release manifest and checks that all seven images are available.
 2. Builds the release bundle and opens port 22 to the runner's IP only.
 3. Uploads the bundle as the `deploy` user, verifying the host key against
    Terraform's output.
@@ -243,10 +243,10 @@ The deployment workflow does the following:
    4. Runs the migrations.
    5. Starts the services and nginx.
    6. Obtains the certificate.
-5. Smoke-tests `https://DOMAIN/health` and `/ping` and checks `/version` matches
+5. Smoke-tests `https://DOMAIN/api/health`, `/api/ping`, and `/`, and checks `/api/version` matches
    the selected release and commit, then always removes the SSH rule.
 
-Pull-request CI does not build the six release service images;
+Pull-request CI does not build the seven release service images;
 those builds happen in **Build release**. CI still builds the nginx image to
 validate its configuration and `/version` endpoint. If an image build fails, no
 manifest is published; the release remains published and some images may already
@@ -260,9 +260,10 @@ checks referring to the old `Build ...` matrix jobs.
 To verify manually:
 
 ```bash
-curl -fsS https://logs.example.com/health
-curl -fsS https://logs.example.com/ping
-curl -fsS https://logs.example.com/version
+curl -fsS https://logs.example.com/api/health
+curl -fsS https://logs.example.com/api/ping
+curl -fsS https://logs.example.com/
+curl -fsS https://logs.example.com/api/version
 ```
 
 The public `/version` response is JSON, for example

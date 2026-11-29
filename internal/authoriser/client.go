@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"slices"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 type Client struct {
@@ -83,7 +85,7 @@ func (c *Client) VerifyAPIKey(ctx context.Context, apiKey string) (APIKey, error
 	if err := json.Unmarshal(data, &key); err != nil {
 		return APIKey{}, fmt.Errorf("decode authoriser response: %w", err)
 	}
-	if key.Key != apiKey || key.AccountID == "" || key.Scopes == nil {
+	if key.Key != apiKey || key.AccountID == "" || key.KeyID == uuid.Nil || key.StreamID == uuid.Nil || key.Scopes == nil {
 		return APIKey{}, fmt.Errorf("invalid authoriser response")
 	}
 	return key, nil
@@ -100,5 +102,7 @@ func (c *Client) Authorize(ctx context.Context, apiKey string, scope Scope) (Aut
 	return Authorization{
 		Authorized: scope == ScopeNone || slices.Contains(key.Scopes, string(scope)),
 		AccountID:  key.AccountID,
+		KeyID:      key.KeyID,
+		StreamID:   key.StreamID,
 	}, nil
 }

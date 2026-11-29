@@ -26,6 +26,9 @@ func New(client *pgxpool.Pool) *Store {
 	return &Store{client: client}
 }
 
+// StoreAPIKey inserts a key only while its stream is active and owned by the
+// key's account; otherwise it returns pgx.ErrNoRows. The stream row is locked
+// so a concurrent stream deletion cannot leave an active key behind.
 func (s *Store) StoreAPIKey(ctx context.Context, entry *APIKeyEntry) error {
 	scopes := entry.Scopes
 	if scopes == nil {
@@ -33,10 +36,15 @@ func (s *Store) StoreAPIKey(ctx context.Context, entry *APIKeyEntry) error {
 	}
 	err := s.client.QueryRow(
 		ctx,
-		`INSERT INTO api_keys (account_id, key, created_at, exp, rate_limit_window, rate_limit_max, scopes)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		`INSERT INTO api_keys (account_id, stream_id, name, key, created_at, exp, rate_limit_window, rate_limit_max, scopes)
+		 SELECT $1, id, $3, $4, $5, $6, $7, $8, $9
+		 FROM streams
+		 WHERE id = $2 AND account_id = $1 AND deleted_at IS NULL
+		 FOR SHARE
 		 RETURNING id`,
 		entry.AccountID,
+		entry.StreamID,
+		entry.Name,
 		entry.Key,
 		entry.CreatedAt,
 		entry.Exp,
@@ -54,42 +62,116 @@ func (s *Store) WriteLog(ctx context.Context, entry logservice.Log) error {
 	return s.StoreLog(ctx, &LogEntry{
 		ID:        entry.ID,
 		AccountID: entry.AccountID,
-		Message:   entry.Message,
+		KeyID:     entry.KeyID,
+		StreamID:  entry.StreamID,
+		Log:       entry.Log,
 		CreatedAt: entry.CreatedAt,
 	})
 }
 
 func (s *Store) ReadLogsPaginated(
 	ctx context.Context,
-	identity logservice.Identity,
+	stream logservice.StreamRef,
 	limit int,
 	cursor logservice.LogCursor,
 ) ([]logservice.Log, error) {
-	entries, err, _ := s.GetPaginatedLogsByAccount(ctx, identity.AccountID, limit, cursor)
+	entries, err, _ := s.GetPaginatedLogsByStream(ctx, stream, limit, cursor)
 	if err != nil {
 		return nil, err
 	}
+	return toServiceLogs(entries), nil
+}
 
+// ReadLogsAfter returns up to limit logs strictly after the cursor, oldest
+// first.
+func (s *Store) ReadLogsAfter(
+	ctx context.Context,
+	stream logservice.StreamRef,
+	after logservice.LogCursor,
+	limit int,
+) ([]logservice.Log, error) {
+	rows, err := s.client.Query(
+		ctx,
+		`SELECT id, account_id, api_key_id, stream_id, log, created_at
+		 FROM logs
+		 WHERE account_id = $1 AND stream_id = $2 AND (created_at, id) > ($3, $4)
+		 ORDER BY created_at ASC, id ASC
+		 LIMIT $5`,
+		stream.AccountID, stream.StreamID, after.CreatedAt, after.ID, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query stream logs after cursor: %w", err)
+	}
+	defer rows.Close()
+	logs, err := scanLogEntries(rows)
+	if err != nil {
+		return nil, err
+	}
+	return toServiceLogs(logs), nil
+}
+
+func (s *Store) StreamActive(ctx context.Context, stream logservice.StreamRef) (bool, error) {
+	var active bool
+	err := s.client.QueryRow(
+		ctx,
+		`SELECT EXISTS (
+		     SELECT 1 FROM streams
+		     WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
+		 )`,
+		stream.StreamID, stream.AccountID,
+	).Scan(&active)
+	if err != nil {
+		return false, fmt.Errorf("check stream: %w", err)
+	}
+	return active, nil
+}
+
+func toServiceLogs(entries []*LogEntry) []logservice.Log {
 	logs := make([]logservice.Log, 0, len(entries))
 	for _, entry := range entries {
 		logs = append(logs, logservice.Log{
 			ID:        entry.ID,
 			AccountID: entry.AccountID,
-			Message:   entry.Message,
+			KeyID:     entry.KeyID,
+			StreamID:  entry.StreamID,
+			Log:       entry.Log,
 			CreatedAt: entry.CreatedAt,
 		})
+	}
+	return logs
+}
+
+func scanLogEntries(rows pgx.Rows) ([]*LogEntry, error) {
+	var logs []*LogEntry
+	for rows.Next() {
+		var log LogEntry
+		if err := rows.Scan(&log.ID, &log.AccountID, &log.KeyID, &log.StreamID, &log.Log, &log.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan stream log: %w", err)
+		}
+		logs = append(logs, &log)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate stream logs: %w", err)
 	}
 	return logs, nil
 }
 
+// StoreLog inserts the log and notifies followers of its stream. The
+// notification is delivered when the insert commits.
 func (s *Store) StoreLog(ctx context.Context, entry *LogEntry) error {
 	_, err := s.client.Exec(
 		ctx,
-		`INSERT INTO logs (id, account_id, message, created_at)
-		 VALUES ($1, $2, $3, $4)`,
+		`WITH inserted AS (
+		     INSERT INTO logs (id, account_id, api_key_id, stream_id, log, created_at)
+		     VALUES ($1, $2, $3, $4, $5, $6)
+		     RETURNING stream_id
+		 )
+		 SELECT pg_notify('`+logStreamChannel+`', stream_id::text) FROM inserted`,
 		entry.ID,
 		entry.AccountID,
-		entry.Message,
+		entry.KeyID,
+		entry.StreamID,
+		entry.Log,
 		entry.CreatedAt,
 	)
 	if err != nil {
@@ -101,7 +183,7 @@ func (s *Store) StoreLog(ctx context.Context, entry *LogEntry) error {
 func (s *Store) GetLogsByAccount(ctx context.Context, accountID string) ([]*LogEntry, error) {
 	rows, err := s.client.Query(
 		ctx,
-		`SELECT id, account_id, message, created_at
+		`SELECT id, account_id, log, created_at
 		 FROM logs
 		 WHERE account_id = $1
 		 ORDER BY created_at DESC`,
@@ -115,7 +197,7 @@ func (s *Store) GetLogsByAccount(ctx context.Context, accountID string) ([]*LogE
 	var logs []*LogEntry
 	for rows.Next() {
 		var log LogEntry
-		if err := rows.Scan(&log.ID, &log.AccountID, &log.Message, &log.CreatedAt); err != nil {
+		if err := rows.Scan(&log.ID, &log.AccountID, &log.Log, &log.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan account log: %w", err)
 		}
 		logs = append(logs, &log)
@@ -126,19 +208,19 @@ func (s *Store) GetLogsByAccount(ctx context.Context, accountID string) ([]*LogE
 	return logs, nil
 }
 
-func (s *Store) GetPaginatedLogsByAccount(
+func (s *Store) GetPaginatedLogsByStream(
 	ctx context.Context,
-	accountID string,
+	stream logservice.StreamRef,
 	limit int,
 	cursor logservice.LogCursor,
 ) ([]*LogEntry, error, bool) {
 	query := `
-		SELECT id, account_id, message, created_at
+		SELECT id, account_id, api_key_id, stream_id, log, created_at
 		FROM logs
-		WHERE account_id = $1`
-	args := []any{accountID}
+		WHERE account_id = $1 AND stream_id = $2`
+	args := []any{stream.AccountID, stream.StreamID}
 	if !cursor.CreatedAt.IsZero() {
-		query += ` AND (created_at, id) < ($2, $3)`
+		query += ` AND (created_at, id) < ($3, $4)`
 		args = append(args, cursor.CreatedAt, cursor.ID)
 	}
 	query += `
@@ -152,20 +234,13 @@ func (s *Store) GetPaginatedLogsByAccount(
 		args...,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("query account logs: %w", err), false
+		return nil, fmt.Errorf("query stream logs: %w", err), false
 	}
 	defer rows.Close()
 
-	var logs []*LogEntry
-	for rows.Next() {
-		var log LogEntry
-		if err := rows.Scan(&log.ID, &log.AccountID, &log.Message, &log.CreatedAt); err != nil {
-			return nil, fmt.Errorf("scan account log: %w", err), false
-		}
-		logs = append(logs, &log)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate account logs: %w", err), false
+	logs, err := scanLogEntries(rows)
+	if err != nil {
+		return nil, err, false
 	}
 	return logs, nil, len(logs) > limit
 }
@@ -173,18 +248,21 @@ func (s *Store) GetPaginatedLogsByAccount(
 func (s *Store) GetAPIKeyByAPIKeyHash(ctx context.Context, apiKeyHash string) (*APIKeyEntry, error) {
 	row := s.client.QueryRow(
 		ctx,
-		`SELECT id, account_id, key, created_at, exp, rate_limit_window, rate_limit_max,
-		        deactivated_at, deactivated_by, soft_deleted, scopes
-		 FROM api_keys
-		 WHERE key = $1
-		   AND soft_deleted = FALSE
-		   AND deactivated_at IS NULL
-		   AND exp > EXTRACT(EPOCH FROM statement_timestamp())`,
+		`SELECT k.id, k.account_id, k.stream_id, k.name, k.key, k.created_at, k.exp,
+		        k.rate_limit_window, k.rate_limit_max,
+		        k.deactivated_at, k.deactivated_by, k.soft_deleted, k.scopes
+		 FROM api_keys k
+		 JOIN streams s ON s.id = k.stream_id AND s.account_id = k.account_id
+		 WHERE k.key = $1
+		   AND k.soft_deleted = FALSE
+		   AND k.deactivated_at IS NULL
+		   AND k.exp > EXTRACT(EPOCH FROM statement_timestamp())
+		   AND s.deleted_at IS NULL`,
 		apiKeyHash,
 	)
 	var entry APIKeyEntry
 	if err := row.Scan(
-		&entry.ID, &entry.AccountID, &entry.Key, &entry.CreatedAt, &entry.Exp,
+		&entry.ID, &entry.AccountID, &entry.StreamID, &entry.Name, &entry.Key, &entry.CreatedAt, &entry.Exp,
 		&entry.RateLimitWindow, &entry.RateLimitMax,
 		&entry.DeactivatedAt, &entry.DeactivatedBy, &entry.SoftDeleted,
 		&entry.Scopes,
@@ -202,7 +280,9 @@ func (s *Store) GetAPIKeyCredentials(ctx context.Context, keyHash string) (autho
 	if err != nil {
 		return authoriser.Credentials{}, err
 	}
-	return authoriser.Credentials{AccountID: entry.AccountID, Scopes: entry.Scopes}, nil
+	return authoriser.Credentials{
+		AccountID: entry.AccountID, KeyID: entry.ID, StreamID: entry.StreamID, Scopes: entry.Scopes,
+	}, nil
 }
 
 func (s *Store) SoftDeleteAPIKeyByAPIKeyHash(ctx context.Context, apiKeyHash string) error {
@@ -227,30 +307,32 @@ func (s *Store) deactivateAPIKey(ctx context.Context, query string, value any) e
 	return nil
 }
 
-func (s *Store) DeleteLogsByAccountID(ctx context.Context, accountID uuid.UUID) error {
+func (s *Store) DeleteLogsByStream(ctx context.Context, stream logservice.StreamRef) error {
 	result, err := s.client.Exec(
 		ctx,
 		`DELETE FROM logs
-		 WHERE account_id = $1`,
-		accountID.String(),
+		 WHERE account_id = $1 AND stream_id = $2`,
+		stream.AccountID,
+		stream.StreamID,
 	)
 	if err != nil {
-		return fmt.Errorf("delete logs by account ID: %w", err)
+		return fmt.Errorf("delete logs by stream: %w", err)
 	}
 	if result.RowsAffected() == 0 {
-		return fmt.Errorf("delete logs by account ID: %w", pgx.ErrNoRows)
+		return fmt.Errorf("delete logs by stream: %w", pgx.ErrNoRows)
 	}
 	return nil
 }
 
-func (s *Store) DeleteLog(ctx context.Context, logID uuid.UUID, accountID uuid.UUID) error {
+func (s *Store) DeleteLog(ctx context.Context, logID uuid.UUID, stream logservice.StreamRef) error {
 	result, err := s.client.Exec(
 		ctx,
 		`DELETE FROM logs
 		 WHERE id = $1
-		   AND account_id = $2`,
+		   AND account_id = $2 AND stream_id = $3`,
 		logID,
-		accountID.String(),
+		stream.AccountID,
+		stream.StreamID,
 	)
 	if err != nil {
 		return fmt.Errorf("delete log: %w", err)
@@ -346,6 +428,16 @@ func (s *Store) SoftDeleteAccountByID(ctx context.Context, id uuid.UUID) error {
 	}
 	if result.RowsAffected() != 1 {
 		return tokenhandler.ErrAccountIneligible
+	}
+
+	_, err = tx.Exec(ctx, `
+        UPDATE streams
+        SET deleted_at = now()
+        WHERE account_id = $1
+          AND deleted_at IS NULL
+    `, id.String())
+	if err != nil {
+		return fmt.Errorf("soft delete account streams: %w", err)
 	}
 
 	_, err = tx.Exec(ctx, `
