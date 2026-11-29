@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -57,4 +58,27 @@ func applyTestMigration(t *testing.T, ctx context.Context, pool *pgxpool.Pool, n
 	if _, err := pool.Exec(ctx, string(migration)); err != nil {
 		t.Fatalf("apply %s: %v", name, err)
 	}
+}
+
+func applyAllTestMigrations(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	for _, migration := range []string{
+		"000001_create_logs.up.sql",
+		"000002_rename_logs_message_to_log.up.sql",
+		"000003_scope_logs_by_api_key.up.sql",
+		"000004_create_streams.up.sql",
+	} {
+		applyTestMigration(t, ctx, pool, migration)
+	}
+}
+
+func insertTestStream(t *testing.T, ctx context.Context, pool *pgxpool.Pool, accountID string) uuid.UUID {
+	t.Helper()
+	var id uuid.UUID
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO streams (account_id, name) VALUES ($1, 'test stream') RETURNING id`, accountID,
+	).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }

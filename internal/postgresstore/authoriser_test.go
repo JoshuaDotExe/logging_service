@@ -24,19 +24,17 @@ func TestAuthoriserIntegration(t *testing.T) {
 	defer cancel()
 	testPool := newAPIKeyTestPool(t, ctx)
 	config := testPool.Config()
-	apply := func(name string) {
-		t.Helper()
-		applyTestMigration(t, ctx, testPool, name)
-	}
 	hash := func(raw string) string {
 		digest := sha256.Sum256([]byte(raw))
 		return hex.EncodeToString(digest[:])
 	}
-	apply("000001_create_logs.up.sql")
+	applyAllTestMigrations(t, ctx, testPool)
+	legacyAccount := uuid.NewString()
+	legacyStream := insertTestStream(t, ctx, testPool, legacyAccount)
 	if _, err := testPool.Exec(ctx,
-		`INSERT INTO api_keys (account_id, key, exp, rate_limit_window, rate_limit_max)
-		 VALUES ($1, $2, $3, 60, 100)`,
-		uuid.NewString(), hash("log_legacy"), time.Now().Add(time.Hour).Unix(),
+		`INSERT INTO api_keys (account_id, stream_id, key, exp, rate_limit_window, rate_limit_max)
+		 VALUES ($1, $2, $3, $4, 60, 100)`,
+		legacyAccount, legacyStream, hash("log_legacy"), time.Now().Add(time.Hour).Unix(),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -50,23 +48,31 @@ func TestAuthoriserIntegration(t *testing.T) {
 
 	store := New(testPool)
 	accountID := uuid.NewString()
+	streamID := insertTestStream(t, ctx, testPool, accountID)
+	deletedStreamID := insertTestStream(t, ctx, testPool, accountID)
 	entry := APIKeyEntry{
-		AccountID: accountID, Key: hash("log_active"), Scopes: []string{"read", "write"},
+		AccountID: accountID, StreamID: streamID, Key: hash("log_active"), Scopes: []string{"read", "write"},
 		CreatedAt: time.Now().UTC(), Exp: time.Now().Add(time.Hour).Unix(),
 		RateLimitWindow: 60, RateLimitMax: 100,
 	}
 	if err := store.StoreAPIKey(ctx, &entry); err != nil {
 		t.Fatal(err)
 	}
-	for _, raw := range []string{"log_expired", "log_soft_deleted", "log_deactivated"} {
+	for _, raw := range []string{"log_expired", "log_soft_deleted", "log_deactivated", "log_deleted_stream"} {
 		key := entry
 		key.Key = hash(raw)
 		if raw == "log_expired" {
 			key.Exp = time.Now().Add(-time.Minute).Unix()
 		}
+		if raw == "log_deleted_stream" {
+			key.StreamID = deletedStreamID
+		}
 		if err := store.StoreAPIKey(ctx, &key); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := testPool.Exec(ctx, `UPDATE streams SET deleted_at = now() WHERE id = $1`, deletedStreamID); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := testPool.Exec(ctx, `UPDATE api_keys SET soft_deleted = TRUE WHERE key = $1`, hash("log_soft_deleted")); err != nil {
 		t.Fatal(err)
@@ -100,14 +106,15 @@ func TestAuthoriserIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if key.Key != "log_active" || key.AccountID != accountID || !slices.Equal(key.Scopes, entry.Scopes) {
+	if key.Key != "log_active" || key.AccountID != accountID || key.KeyID != entry.ID ||
+		key.StreamID != streamID || !slices.Equal(key.Scopes, entry.Scopes) {
 		t.Fatalf("incorrect API key credentials: %+v", key)
 	}
 	key, err = client.VerifyAPIKey(ctx, "log_legacy")
 	if err != nil || key.Scopes == nil || len(key.Scopes) != 0 {
 		t.Fatalf("legacy key scopes = %v, error = %v", key.Scopes, err)
 	}
-	for _, raw := range []string{"log_missing", "log_expired", "log_soft_deleted", "log_deactivated"} {
+	for _, raw := range []string{"log_missing", "log_expired", "log_soft_deleted", "log_deactivated", "log_deleted_stream"} {
 		if _, err := client.VerifyAPIKey(ctx, raw); !errors.Is(err, authoriser.ErrInvalidAPIKey) {
 			t.Fatalf("inactive key %q returned error %v", raw, err)
 		}

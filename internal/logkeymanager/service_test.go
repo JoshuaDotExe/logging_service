@@ -17,6 +17,7 @@ import (
 type storeStub struct {
 	key       LogKey
 	keys      []LogKey
+	stream    Stream
 	keyHash   string
 	accountID uuid.UUID
 	id        uuid.UUID
@@ -38,6 +39,38 @@ func (s *storeStub) GetLogKeysByAccountID(ctx context.Context, accountID uuid.UU
 	return s.keys, s.err
 }
 
+func (s *storeStub) GetLogKeysByStreamID(ctx context.Context, accountID, streamID uuid.UUID) ([]LogKey, error) {
+	s.calls++
+	s.ctx, s.accountID, s.id = ctx, accountID, streamID
+	return s.keys, s.err
+}
+
+func (s *storeStub) CreateStream(ctx context.Context, stream Stream) (Stream, error) {
+	s.calls++
+	s.ctx = ctx
+	stream.ID = uuid.New()
+	s.stream = stream
+	return stream, s.err
+}
+
+func (s *storeStub) GetStreamsByAccountID(ctx context.Context, accountID uuid.UUID) ([]Stream, error) {
+	s.calls++
+	s.ctx, s.accountID = ctx, accountID
+	return nil, s.err
+}
+
+func (s *storeStub) GetStream(ctx context.Context, accountID, id uuid.UUID) (Stream, error) {
+	s.calls++
+	s.ctx, s.accountID, s.id = ctx, accountID, id
+	return s.stream, s.err
+}
+
+func (s *storeStub) SoftDeleteStream(ctx context.Context, accountID, id uuid.UUID) error {
+	s.calls++
+	s.ctx, s.accountID, s.id = ctx, accountID, id
+	return s.err
+}
+
 func (s *storeStub) GetLogKeyByID(ctx context.Context, id uuid.UUID) (LogKey, error) {
 	s.calls++
 	s.ctx, s.id = ctx, id
@@ -51,7 +84,7 @@ func (s *storeStub) SoftDeleteLogKey(ctx context.Context, id uuid.UUID) error {
 }
 
 func TestCreateLogKey(t *testing.T) {
-	accountID := uuid.New()
+	accountID, streamID := uuid.New(), uuid.New()
 	seen := make(map[string]bool)
 	for _, scopes := range [][]string{
 		nil,
@@ -64,7 +97,7 @@ func TestCreateLogKey(t *testing.T) {
 		store := &storeStub{}
 		service := NewService(store)
 		before := time.Now().UTC().Truncate(time.Second)
-		key, err := service.CreateLogKey(t.Context(), accountID, scopes)
+		key, err := service.CreateLogKey(t.Context(), accountID, NewLogKey{StreamID: streamID, Name: " ci ", Scopes: scopes})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -72,7 +105,7 @@ func TestCreateLogKey(t *testing.T) {
 		if wantScopes == nil {
 			wantScopes = []string{"write"}
 		}
-		if key.ID == uuid.Nil || key.AccountID != accountID.String() ||
+		if key.ID == uuid.Nil || key.AccountID != accountID.String() || key.StreamID != streamID || key.Name != "ci" ||
 			!slices.Equal(key.Scopes, wantScopes) || key.SoftDeleted || key.DeactivatedAt != nil {
 			t.Fatalf("unexpected created key: %+v", key.LogKey)
 		}
@@ -98,21 +131,24 @@ func TestCreateLogKey(t *testing.T) {
 }
 
 func TestCreateLogKeyRejectsInvalidInput(t *testing.T) {
+	streamID := uuid.New()
 	for _, tt := range []struct {
 		name      string
 		accountID uuid.UUID
-		scopes    []string
+		input     NewLogKey
 		wantErr   error
 	}{
-		{name: "nil account", wantErr: ErrInvalidAccountID},
-		{name: "empty scopes", accountID: uuid.New(), scopes: []string{}, wantErr: ErrInvalidScopes},
-		{name: "unknown scope", accountID: uuid.New(), scopes: []string{"admin"}, wantErr: ErrInvalidScopes},
-		{name: "duplicate scopes", accountID: uuid.New(), scopes: []string{"write", "write"}, wantErr: ErrInvalidScopes},
-		{name: "too many scopes", accountID: uuid.New(), scopes: []string{"read", "write", "delete", "read"}, wantErr: ErrInvalidScopes},
+		{name: "nil account", input: NewLogKey{StreamID: streamID}, wantErr: ErrInvalidAccountID},
+		{name: "nil stream", accountID: uuid.New(), wantErr: ErrInvalidStreamID},
+		{name: "overlong name", accountID: uuid.New(), input: NewLogKey{StreamID: streamID, Name: strings.Repeat("n", 101)}, wantErr: ErrInvalidName},
+		{name: "empty scopes", accountID: uuid.New(), input: NewLogKey{StreamID: streamID, Scopes: []string{}}, wantErr: ErrInvalidScopes},
+		{name: "unknown scope", accountID: uuid.New(), input: NewLogKey{StreamID: streamID, Scopes: []string{"admin"}}, wantErr: ErrInvalidScopes},
+		{name: "duplicate scopes", accountID: uuid.New(), input: NewLogKey{StreamID: streamID, Scopes: []string{"write", "write"}}, wantErr: ErrInvalidScopes},
+		{name: "too many scopes", accountID: uuid.New(), input: NewLogKey{StreamID: streamID, Scopes: []string{"read", "write", "delete", "read"}}, wantErr: ErrInvalidScopes},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			store := &storeStub{}
-			_, err := NewService(store).CreateLogKey(t.Context(), tt.accountID, tt.scopes)
+			_, err := NewService(store).CreateLogKey(t.Context(), tt.accountID, tt.input)
 			if !errors.Is(err, tt.wantErr) || store.calls != 0 {
 				t.Fatalf("error = %v, store calls = %d", err, store.calls)
 			}
@@ -161,7 +197,7 @@ func TestLogKeyOperationsPreserveStoreErrors(t *testing.T) {
 	failure := errors.New("store unavailable")
 	store := &storeStub{err: failure}
 	service := NewService(store)
-	key, err := service.CreateLogKey(t.Context(), uuid.New(), nil)
+	key, err := service.CreateLogKey(t.Context(), uuid.New(), NewLogKey{StreamID: uuid.New()})
 	if !errors.Is(err, failure) || key.APIKey != "" {
 		t.Fatalf("create error = %v, returned key = %q", err, key.APIKey)
 	}

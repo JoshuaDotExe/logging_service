@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+
+	"github.com/google/uuid"
 )
 
 var ErrInvalidAPIKey = errors.New("invalid API key")
@@ -22,6 +24,8 @@ const (
 type Authorization struct {
 	Authorized bool
 	AccountID  string
+	KeyID      uuid.UUID
+	StreamID   uuid.UUID
 }
 
 type Authorizer interface {
@@ -30,13 +34,17 @@ type Authorizer interface {
 
 type Credentials struct {
 	AccountID string
+	KeyID     uuid.UUID
+	StreamID  uuid.UUID
 	Scopes    []string
 }
 
 type APIKey struct {
-	Key       string   `json:"api_key"`
-	AccountID string   `json:"account_id"`
-	Scopes    []string `json:"scopes"`
+	Key       string    `json:"api_key"`
+	AccountID string    `json:"account_id"`
+	KeyID     uuid.UUID `json:"key_id"`
+	StreamID  uuid.UUID `json:"stream_id"`
+	Scopes    []string  `json:"scopes"`
 }
 
 type APIKeyReader interface {
@@ -65,6 +73,8 @@ func (s *Service) VerifyAPIKey(ctx context.Context, apiKey string) (APIKey, erro
 	return APIKey{
 		Key:       apiKey,
 		AccountID: credentials.AccountID,
+		KeyID:     credentials.KeyID,
+		StreamID:  credentials.StreamID,
 		Scopes:    append([]string{}, credentials.Scopes...),
 	}, nil
 }

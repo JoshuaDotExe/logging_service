@@ -33,6 +33,11 @@ services:
       LOGSERVICE_ENV: "${LOGSERVICE_ENV:-}"
       LOGSERVICE_AUTH_MODE: "${LOGSERVICE_AUTH_MODE:-authoriser}"
       AUTHORISER_URL: "${AUTHORISER_URL:-http://authoriser:${AUTHORISER_API_PORT}}"
+      JWT_PUBLIC_KEY_PATH: /run/secrets/jwt_public_key
+      JWT_ISSUER: "${JWT_ISSUER:-logging-service}"
+      JWT_AUDIENCE: "${JWT_AUDIENCE:-account-management}"
+    secrets:
+      - jwt_public_key
     networks:
       - edge
       - backend
@@ -68,6 +73,12 @@ services:
       - jwt_private_key
     networks:
       - backend
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile.ui
+    networks:
+      - edge
   nginx:
     build:
       context: .
@@ -92,6 +103,7 @@ services:
       - accountmanager
       - logkeymanager
       - logservice
+      - ui
   postgres:
     image: "postgres:alpine"
     environment:

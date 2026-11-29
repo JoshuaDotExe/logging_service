@@ -11,7 +11,7 @@ digest="sha256:$(printf '%064d' 0)"
 jq -n --arg digest "$digest" --arg commit "$RELEASE_COMMIT" \
   '{schema: 1, repository: "example/repo", version: "v1.2.3", commit: $commit,
     images: {accountmanager: $digest, authoriser: $digest, logkeymanager: $digest,
-             logservice: $digest, nginx: $digest, tokenhandler: $digest}}' >"$tmp/valid.json"
+             logservice: $digest, nginx: $digest, tokenhandler: $digest, ui: $digest}}' >"$tmp/valid.json"
 bash "$root/deploy/image-manifest.sh" "$tmp/valid.json"
 
 for filter in \

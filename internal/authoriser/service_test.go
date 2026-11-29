@@ -7,6 +7,8 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 type readerStub struct {
@@ -24,8 +26,10 @@ func (s *readerStub) GetAPIKeyCredentials(ctx context.Context, hash string) (Cre
 
 func TestVerifyAPIKeyReturnsKeyAndStoredScopes(t *testing.T) {
 	rawKey := "log_test-key"
+	keyID := uuid.New()
+	streamID := uuid.New()
 	for _, scopes := range [][]string{{"read", "write"}, {}} {
-		reader := &readerStub{credentials: Credentials{AccountID: "account", Scopes: scopes}}
+		reader := &readerStub{credentials: Credentials{AccountID: "account", KeyID: keyID, StreamID: streamID, Scopes: scopes}}
 		service := NewService(reader)
 		ctx := t.Context()
 		got, err := service.VerifyAPIKey(ctx, rawKey)
@@ -36,7 +40,7 @@ func TestVerifyAPIKeyReturnsKeyAndStoredScopes(t *testing.T) {
 		if reader.hash != hex.EncodeToString(digest[:]) || reader.ctx != ctx {
 			t.Fatal("reader did not receive the key hash and caller context")
 		}
-		want := APIKey{Key: rawKey, AccountID: "account", Scopes: scopes}
+		want := APIKey{Key: rawKey, AccountID: "account", KeyID: keyID, StreamID: streamID, Scopes: scopes}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("key = %+v, want %+v", got, want)
 		}

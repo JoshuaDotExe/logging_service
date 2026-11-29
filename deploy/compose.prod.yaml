@@ -70,6 +70,14 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+  ui:
+    <<: *app
+    image: "${IMAGE_REGISTRY:?}/ui@${UI_IMAGE_DIGEST:?}"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
   nginx:
     <<: *app
     image: "${IMAGE_REGISTRY:?}/nginx@${NGINX_IMAGE_DIGEST:?}"
@@ -81,6 +89,8 @@ services:
       logkeymanager:
         condition: service_healthy
       logservice:
+        condition: service_healthy
+      ui:
         condition: service_healthy
   postgres:
     <<: *app

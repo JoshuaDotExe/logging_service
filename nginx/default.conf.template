@@ -1,6 +1,8 @@
 limit_req_zone $binary_remote_addr zone=account_ingress:10m rate=10r/m;
 limit_req_zone $binary_remote_addr zone=key_ingress:10m rate=30r/m;
+limit_req_zone $binary_remote_addr zone=stream_ingress:10m rate=120r/m;
 limit_req_zone $binary_remote_addr zone=log_ingress:10m rate=100r/s;
+limit_conn_zone $binary_remote_addr zone=live_logs:10m;
 
 server {
     listen 80;
@@ -50,54 +52,111 @@ server {
     proxy_read_timeout 15s;
     proxy_next_upstream off;
 
-    location = /health {
+    location = /api/health {
         access_log off;
         default_type text/plain;
         return 200 "ok\n";
     }
 
-    location = /version {
+    location = /api/version {
         access_log off;
         default_type application/json;
         return 200 '{"version":"${RELEASE_VERSION}","commit":"${RELEASE_COMMIT}"}\n';
     }
 
-    location = /account {
-        limit_req zone=account_ingress burst=10 nodelay;
-        client_max_body_size 4k;
-        proxy_pass http://accountmanager:${ACCOUNTMANAGER_API_PORT};
-    }
-
-    location = /login {
+    location = /api/account/login {
         limit_req zone=account_ingress burst=5 nodelay;
         client_max_body_size 4k;
+        rewrite ^/api/account/login$ /login break;
         proxy_pass http://accountmanager:${ACCOUNTMANAGER_API_PORT};
     }
 
-    location ^~ /logkey {
+    location = /api/account {
+        limit_req zone=account_ingress burst=10 nodelay;
+        client_max_body_size 4k;
+        rewrite ^/api/account$ /account break;
+        proxy_pass http://accountmanager:${ACCOUNTMANAGER_API_PORT};
+    }
+
+    location ^~ /api/logkey {
         limit_req zone=key_ingress burst=10 nodelay;
         client_max_body_size 4k;
+        rewrite ^/api(.*)$ $1 break;
         proxy_pass http://logkeymanager:${LOGKEYMANAGER_API_PORT};
     }
 
-    location ^~ /logs {
+    location ^~ /api/stream {
+        limit_req zone=stream_ingress burst=30 nodelay;
+        client_max_body_size 4k;
+        rewrite ^/api(.*)$ $1 break;
+        proxy_pass http://logkeymanager:${LOGKEYMANAGER_API_PORT};
+    }
+
+    # Live log streams are long-lived server-sent event responses. Logservice
+    # sends a keep-alive every 10 seconds, which keeps the read timeout from
+    # firing, and also sets X-Accel-Buffering: no.
+    location = /api/logs/live {
+        limit_req zone=log_ingress burst=50 nodelay;
+        limit_conn live_logs 20;
+        limit_conn_status 429;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 60s;
+        client_max_body_size 4k;
+        rewrite ^/api(.*)$ $1 break;
+        proxy_pass http://logservice:${LOGSERVICE_API_PORT};
+    }
+
+    # Read-only log access for logged-in accounts, including their live streams.
+    location ^~ /api/logs/streams/ {
+        limit_req zone=log_ingress burst=50 nodelay;
+        limit_conn live_logs 20;
+        limit_conn_status 429;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 60s;
+        client_max_body_size 4k;
+        rewrite ^/api(.*)$ $1 break;
+        proxy_pass http://logservice:${LOGSERVICE_API_PORT};
+    }
+
+    location ^~ /api/logs {
         limit_req zone=log_ingress burst=200 nodelay;
         client_max_body_size 1m;
+        rewrite ^/api(.*)$ $1 break;
         proxy_pass http://logservice:${LOGSERVICE_API_PORT};
     }
 
-    location = /log {
+    location = /api/log {
         limit_req zone=log_ingress burst=50 nodelay;
         client_max_body_size 4k;
+        rewrite ^/api(.*)$ $1 break;
         proxy_pass http://logservice:${LOGSERVICE_API_PORT};
     }
 
-    location = /ping {
+    location = /api/ping {
         access_log off;
+        rewrite ^/api(.*)$ $1 break;
         proxy_pass http://logservice:${LOGSERVICE_API_PORT};
+    }
+
+    location ^~ /api/ {
+        return 404;
+    }
+
+    # These UI routes overlap legacy API paths; never proxy the old API methods.
+    location ~ ^/(?:login|logs(?:/view)?)/?$ {
+        if ($request_method !~ ^(GET|HEAD)$) {
+            return 404;
+        }
+        proxy_pass http://ui:8080;
+    }
+
+    location ~ ^/(account|login|logkey(?:/|$)|logs(?:/|$)|log$|ping$|health$|version$) {
+        return 404;
     }
 
     location / {
-        return 404;
+        proxy_pass http://ui:8080;
     }
 }

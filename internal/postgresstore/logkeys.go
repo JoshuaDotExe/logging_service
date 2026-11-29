@@ -14,16 +14,20 @@ import (
 
 var _ logkeymanager.LogKeyStore = (*Store)(nil)
 
-const logKeyColumns = `id, account_id, scopes, created_at, exp, rate_limit_window,
+const logKeyColumns = `id, account_id, stream_id, name, scopes, created_at, exp, rate_limit_window,
 	rate_limit_max, soft_deleted, deactivated_at, deactivated_by`
 
 func (s *Store) CreateLogKey(ctx context.Context, key logkeymanager.LogKey, keyHash string) (logkeymanager.LogKey, error) {
 	entry := APIKeyEntry{
-		AccountID: key.AccountID, Key: keyHash, Scopes: key.Scopes,
+		AccountID: key.AccountID, StreamID: key.StreamID, Name: key.Name,
+		Key: keyHash, Scopes: key.Scopes,
 		CreatedAt: key.CreatedAt, Exp: key.ExpiresAt.Unix(),
 		RateLimitWindow: key.RateLimitWindow, RateLimitMax: key.RateLimitMax,
 	}
 	if err := s.StoreAPIKey(ctx, &entry); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return logkeymanager.LogKey{}, logkeymanager.ErrStreamNotFound
+		}
 		return logkeymanager.LogKey{}, err
 	}
 	key.ID = entry.ID
@@ -31,25 +35,35 @@ func (s *Store) CreateLogKey(ctx context.Context, key logkeymanager.LogKey, keyH
 }
 
 func (s *Store) GetLogKeysByAccountID(ctx context.Context, accountID uuid.UUID) ([]logkeymanager.LogKey, error) {
+	return s.queryLogKeys(ctx, "account log keys",
+		`WHERE account_id = $1`, accountID.String())
+}
+
+func (s *Store) GetLogKeysByStreamID(ctx context.Context, accountID, streamID uuid.UUID) ([]logkeymanager.LogKey, error) {
+	return s.queryLogKeys(ctx, "stream log keys",
+		`WHERE account_id = $1 AND stream_id = $2`, accountID.String(), streamID)
+}
+
+func (s *Store) queryLogKeys(ctx context.Context, what, where string, args ...any) ([]logkeymanager.LogKey, error) {
 	rows, err := s.client.Query(ctx,
-		`SELECT `+logKeyColumns+` FROM api_keys
-		 WHERE account_id = $1 ORDER BY created_at DESC, id DESC`,
-		accountID.String(),
+		`SELECT `+logKeyColumns+` FROM api_keys `+where+`
+		 ORDER BY created_at DESC, id DESC`,
+		args...,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("query account log keys: %w", err)
+		return nil, fmt.Errorf("query %s: %w", what, err)
 	}
 	defer rows.Close()
 	keys := []logkeymanager.LogKey{}
 	for rows.Next() {
 		key, err := scanLogKey(rows)
 		if err != nil {
-			return nil, fmt.Errorf("scan account log key: %w", err)
+			return nil, fmt.Errorf("scan %s: %w", what, err)
 		}
 		keys = append(keys, key)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate account log keys: %w", err)
+		return nil, fmt.Errorf("iterate %s: %w", what, err)
 	}
 	return keys, nil
 }
@@ -81,7 +95,7 @@ func (s *Store) SoftDeleteLogKey(ctx context.Context, id uuid.UUID) error {
 func scanLogKey(row pgx.Row) (logkeymanager.LogKey, error) {
 	var key logkeymanager.LogKey
 	var expiry int64
-	if err := row.Scan(&key.ID, &key.AccountID, &key.Scopes, &key.CreatedAt, &expiry,
+	if err := row.Scan(&key.ID, &key.AccountID, &key.StreamID, &key.Name, &key.Scopes, &key.CreatedAt, &expiry,
 		&key.RateLimitWindow, &key.RateLimitMax, &key.SoftDeleted, &key.DeactivatedAt, &key.DeactivatedBy); err != nil {
 		return logkeymanager.LogKey{}, err
 	}

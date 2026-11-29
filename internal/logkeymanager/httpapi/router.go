@@ -22,5 +22,11 @@ func NewRouter(service *logkeymanager.Service, logger *slog.Logger, verifier tok
 	keys.GET("/account/:accountID", handler.GetLogKeysByAccountID)
 	keys.GET("/:id", handler.GetLogKeyByID)
 	keys.DELETE("/:id", handler.DeleteLogKey)
+	streams := r.Group("/stream", tokenhandler.RequireAccount(verifier, accounts, logger))
+	streams.POST("", handler.CreateStream)
+	streams.GET("", handler.GetStreams)
+	streams.GET("/:id", handler.GetStream)
+	streams.GET("/:id/keys", handler.GetStreamKeys)
+	streams.DELETE("/:id", handler.DeleteStream)
 	return r
 }

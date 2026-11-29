@@ -14,6 +14,26 @@ permissions:
   contents: read
 
 jobs:
+  ui:
+    name: UI build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
   go:
     name: Go tests
     runs-on: ubuntu-latest
@@ -100,7 +120,7 @@ jobs:
             --arg commit "$RELEASE_COMMIT" --arg digest "$digest" \
             '{schema: 1, repository: $repository, version: $version, commit: $commit,
               images: {accountmanager: $digest, authoriser: $digest, logkeymanager: $digest,
-                       logservice: $digest, nginx: $digest, tokenhandler: $digest}}' \
+                       logservice: $digest, nginx: $digest, tokenhandler: $digest, ui: $digest}}' \
             >"$RUNNER_TEMP/image-manifest.json"
           IMAGE_MANIFEST="$RUNNER_TEMP/image-manifest.json"
           JWT_PRIVATE_KEY=$(openssl genpkey -algorithm ed25519)
@@ -108,7 +128,7 @@ jobs:
           TOKEN_SERVICE_KEY=$(openssl rand -hex 32)
           export JWT_PRIVATE_KEY POSTGRES_PASSWORD TOKEN_SERVICE_KEY IMAGE_MANIFEST
           deploy/build-bundle.sh "$RUNNER_TEMP/bundle"
-          for service in ACCOUNTMANAGER AUTHORISER LOGKEYMANAGER LOGSERVICE NGINX TOKENHANDLER; do
+          for service in ACCOUNTMANAGER AUTHORISER LOGKEYMANAGER LOGSERVICE NGINX TOKENHANDLER UI; do
             grep -Fx "${service}_IMAGE_DIGEST='$digest'" "$RUNNER_TEMP/bundle/runtime/env"
           done
           grep -Fx "RELEASE_VERSION='$RELEASE_VERSION'" "$RUNNER_TEMP/bundle/runtime/env"
@@ -132,7 +152,7 @@ jobs:
             jq -e --arg registry "ghcr.io/${GITHUB_REPOSITORY,,}" \
               --arg digest "sha256:$(printf '%064d' 0)" \
               '.services as $services |
-               all(["accountmanager", "authoriser", "logkeymanager", "logservice", "nginx", "tokenhandler"][];
+               all(["accountmanager", "authoriser", "logkeymanager", "logservice", "nginx", "tokenhandler", "ui"][];
                    $services[.].image == ($registry + "/" + . + "@" + $digest))' >/dev/null
 
       - name: Validate local version defaults
@@ -142,7 +162,7 @@ jobs:
             jq -e '.services.nginx.environment.RELEASE_VERSION == "development" and
                    .services.nginx.environment.RELEASE_COMMIT == "development"' >/dev/null
 
-      - name: Validate nginx config and version endpoint
+      - name: Validate nginx config and routing
         run: |
           tmp="$RUNNER_TEMP/nginx"
           mkdir -p "$tmp"
@@ -154,6 +174,7 @@ jobs:
             --add-host accountmanager:127.0.0.1 \
             --add-host logkeymanager:127.0.0.1 \
             --add-host logservice:127.0.0.1 \
+            --add-host ui:127.0.0.1 \
             -e ACCOUNTMANAGER_API_PORT=8081 \
             -e LOGKEYMANAGER_API_PORT=8082 \
             -e LOGSERVICE_API_PORT=8080 \
@@ -166,13 +187,37 @@ jobs:
             logging-service-nginx:ci)
           trap 'docker rm -f "$container" >/dev/null' EXIT
           docker exec "$container" nginx -t
+          docker exec "$container" sh -c 'printf "%s\n" "server { listen 8080; listen 8081; listen 8082; location / { return 200 \"ui route\"; } }" > /etc/nginx/conf.d/ui-test.conf && nginx -s reload'
+          ready=false
           for attempt in $(seq 1 10); do
-            if docker exec "$container" wget -qO- --no-check-certificate https://127.0.0.1/version |
-              jq -e '.version == "v1.2.3" and .commit == "0123456789abcdef0123456789abcdef01234567"' >/dev/null; then
-              exit 0
+            if docker exec "$container" wget -qO- --no-check-certificate https://127.0.0.1/api/version |
+              jq -e '.version == "v1.2.3" and .commit == "0123456789abcdef0123456789abcdef01234567"' >/dev/null &&
+              [[ "$(docker exec "$container" wget -qO- --no-check-certificate https://127.0.0.1/logs/view 2>/dev/null)" == "ui route" ]]; then
+              ready=true
+              break
             fi
             sleep 1
           done
-          echo "::error::nginx did not return the expected version"
-          docker logs "$container"
-          exit 1
+          if [[ "$ready" != true ]]; then
+            echo "::error::nginx did not return the expected version and UI response"
+            docker logs "$container"
+            exit 1
+          fi
+          for path in / /documentation /login /logs /logs/view /login/ /logs/ /logs/view/ /api/account /api/account/login /api/logs; do
+            result=$(docker exec "$container" wget -qO- --no-check-certificate "https://127.0.0.1$path")
+            [[ "$result" == "ui route" ]] || { echo "::error::$path did not reach its upstream"; exit 1; }
+          done
+          for path in /account /logkey /logs/other /api/unknown; do
+            result=$(docker exec "$container" wget -SO /dev/null --no-check-certificate "https://127.0.0.1$path" 2>&1) || true
+            if ! grep -q 'HTTP/1.1 404' <<<"$result"; then
+              echo "::error::$path did not return 404: $result"
+              exit 1
+            fi
+          done
+          for path in /login /logs /logs/view; do
+            result=$(docker exec "$container" wget -SO /dev/null --no-check-certificate --post-data='' "https://127.0.0.1$path" 2>&1) || true
+            if ! grep -q 'HTTP/1.1 404' <<<"$result"; then
+              echo "::error::POST $path did not return 404: $result"
+              exit 1
+            fi
+          done

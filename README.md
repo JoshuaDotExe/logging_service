@@ -6,6 +6,7 @@
  - Log Key Manager
  - Authoriser
  - Token Handler
+ - React UI
 
 ## Production deployment
 
@@ -21,10 +22,13 @@ With Docker Compose v2 and Make installed, configure `.env`, then run:
 make deploy
 ```
 
-Nginx is the only host-facing application service. It terminates TLS and routes
-`/account`, `/login`, `/logkey/*`, `/logs`, `/log`, and `/ping` to their
-respective backends. Authoriser, Token Handler, and PostgreSQL are not
-published to the host.
+Nginx is the only host-facing application service. It terminates TLS, serves
+the React UI at `/`, and routes `/api/account`, `/api/account/login`,
+`/api/logkey/*`, `/api/stream/*`, `/api/logs`, `/api/log`, `/api/health`, `/api/version`, and
+`/api/ping` to their respective
+backends. The previous top-level API endpoints are not exposed; `/login`,
+`/logs`, and `/logs/view` serve UI pages instead. Authoriser, Token Handler, UI,
+and PostgreSQL are not published directly to the host.
 
 Provide a TLS certificate and matching private key outside the repository:
 
@@ -141,7 +145,8 @@ and `JWT_AUDIENCE`. Account manager requires `POSTGRES_URL`,
 `JWT_PUBLIC_KEY_PATH`, `JWT_ISSUER`, and `JWT_AUDIENCE`.
 Run `go run ./cmd/tokenhandler` and `go run ./cmd/accountmanager`.
 
-Public account endpoints are `POST /account`, `POST /login`, and `GET /health`.
+Public account endpoints are `POST /api/account`, `POST /api/account/login`,
+and the ingress health endpoint `GET /api/health`.
 Login accepts `{"username":"example","password":"your-password"}` and returns:
 
 ```json
@@ -161,7 +166,7 @@ Email verification is not currently enforced. New accounts are created with an
 created before this temporary behavior changed, and legacy pending accounts are
 still ineligible until activated.
 
-`GET /account` and `DELETE /account` require
+`GET /api/account` and `DELETE /api/account` require
 `Authorization: Bearer <access_token>` and operate only on the token's account.
 They no longer accept a username to select another account. Deletion returns
 204. Each management request verifies signature, EdDSA algorithm, issuer,
@@ -190,28 +195,34 @@ no longer accepted; an ordinary logging API key does not grant management access
 Use HTTPS outside a trusted local network. `GET /health` is public and reports
 process liveness.
 
-`POST /logkey` derives the account UUID from the authenticated JWT:
+`POST /api/logkey` derives the account UUID from the authenticated JWT and
+requires the `stream_id` of an active stream the account owns. Every key opens
+exactly one stream (the "door"); a stream can have many keys, and each key's
+scopes decide what it can do there:
 
 ```json
-{}
+{"stream_id":"<stream uuid>","name":"ci runner"}
 ```
 
-An optional `scopes` array may contain any non-duplicated combination of
-`"read"`, `"write"`, and `"delete"`:
+`name` is optional (at most 100 characters). An optional `scopes` array may
+contain any non-duplicated combination of `"read"`, `"write"`, and `"delete"`:
 
 ```json
-{"scopes":["read","write","delete"]}
+{"stream_id":"<stream uuid>","scopes":["read","write","delete"]}
 ```
 
 Omitted scopes default to `["write"]`. Empty arrays, null, duplicate scopes, and
-unknown values are rejected. An optional `account_id` is accepted for compatible
+unknown values are rejected. An unknown, deleted, or foreign stream returns 404.
+An optional `account_id` is accepted for compatible
 clients only if it matches the authenticated account. All active eligible
 accounts may create their own scoped logging keys; no additional role policy is
-introduced. Account identity is attached to the key and consequently to logs
-written with it. Log reads require `read`, writes require `write`, and deletions
-require `delete`.
+introduced. Logs belong to the stream and record which key wrote them (`key_id`).
+Log reads require `read`, writes require `write`, and deletions require
+`delete`. Every key on a stream sees the same logs, so a read-only key can read
+what a write-only key on the same stream wrote.
 
-Creation returns HTTP 201 with `api_key`, the key's database `id`, account ID,
+Creation returns HTTP 201 with `api_key`, the key's database `id`, `stream_id`,
+`name`, account ID,
 scopes, creation/expiry timestamps, and status metadata. Keys contain 32 random
 bytes, have the `log_` prefix, and expire after 30 days. Only their SHA-256 hashes
 are stored in `api_keys`; the raw key is returned in the creation response only
@@ -222,19 +233,36 @@ The remaining management routes are:
 
 | Method | Route | Result |
 |---|---|---|
-| GET | `/logkey/account/:accountID` | `{"keys":[...]}` metadata for every key belonging to that account |
-| GET | `/logkey/:id` | Metadata for a database key UUID |
-| DELETE | `/logkey/:id` | Soft-delete the key; return HTTP 204 |
+| GET | `/api/logkey/account/:accountID` | `{"keys":[...]}` metadata for every key belonging to that account |
+| GET | `/api/logkey/:id` | Metadata for a database key UUID |
+| DELETE | `/api/logkey/:id` | Soft-delete the key; return HTTP 204 |
 
 Listing is restricted to the authenticated account; foreign account IDs return
 403. Inspecting/deleting another account's key returns 404 without exposing its
 metadata. Ownership is checked before deletion.
 
+### Log streams
+
+Streams are managed with the same account JWT. The account is always the
+authenticated one; stream IDs belonging to other accounts return 404. None of
+these responses contain secrets.
+
+| Method | Route | Result |
+|---|---|---|
+| POST | `/api/stream` | Create a stream from `{"name":"...","description":"..."}` (name 1-100, description up to 500 characters); HTTP 201 with `id`, `name`, `description`, `created_at` |
+| GET | `/api/stream` | `{"streams":[...]}` metadata for the account's active streams |
+| GET | `/api/stream/:id` | Metadata for one stream |
+| GET | `/api/stream/:id/keys` | `{"keys":[...]}` metadata (IDs, name, scopes, creation and expiry times, status) for the stream's keys |
+| DELETE | `/api/stream/:id` | Soft-delete the stream and deactivate its keys in one transaction; logs are kept; HTTP 204 |
+
+Deleting an account also soft-deletes its streams.
+
 Metadata queries include expired and soft-deleted keys for inspection, but
 never return raw keys or hashes. Soft deletion retains the row, sets
 `soft_deleted`, and preserves the first `deactivated_at` timestamp on repeat
 requests. It does not delete existing logs. The authoriser rejects a deleted
-key on subsequent lookups. Missing key IDs return 404; invalid requests return
+key on subsequent lookups. A replacement key cannot access logs written by
+the deleted key. Missing key IDs return 404; invalid requests return
 400, unauthorized management requests return 401, and database failures return
 500. Requests are limited to 4 KiB, have a 10-second deadline, and use
 `Cache-Control: no-store`.
@@ -255,7 +283,7 @@ role with only the required `SELECT` privilege on `api_keys` in production.
 For an active key, it returns HTTP 200:
 
 ```json
-{"api_key":"log_example","account_id":"00000000-0000-4000-8000-000000000001","scopes":["read","write"]}
+{"api_key":"log_example","account_id":"00000000-0000-4000-8000-000000000001","key_id":"00000000-0000-4000-8000-000000000002","scopes":["read","write"]}
 ```
 
 The supplied key is SHA-256 hashed for lookup against `api_keys.key`; the
@@ -276,31 +304,62 @@ The application uses the log service and HTTP router. Configure
 `POSTGRES_MIGRATION_URL` is used if `POSTGRES_URL` is unset; use a separate
 limited-permission application role in production.
 
-`POST /logs` accepts `{"message":"example"}` with an `X-API-Key` header.
+`POST /api/logs` accepts `{"log":"example"}` with an `X-API-Key` header.
 Logservice delegates key validation to its authoriser contract and requests the
-`write` scope for ingestion. The account ID returned by the authoriser is passed
-through middleware; caller-supplied account IDs are ignored. Other log routes
-still require an authorized key but do not request a specific scope. Messages
-remain strings. Requests are limited to 1 MiB and database work has a 10-second
-request deadline.
+`write` scope for ingestion. The account ID, key ID, and stream ID returned by
+the authoriser are passed through middleware; caller-supplied IDs are ignored.
+Reads and deletions require the `read` and `delete` scopes respectively, and
+affect the logs of the stream the key opens, whichever key on it wrote them.
+This also applies to `DELETE /api/logs/account`. Keys on a deleted stream are
+rejected. The `log` value is stored as a string;
+callers may submit JSON-formatted text until a
+key-specific log schema is configured. Requests are limited to 1 MiB and
+database work has a 10-second request deadline.
 
 Logservice uses the real authoriser HTTP client by default
 (`LOGSERVICE_AUTH_MODE=authoriser`, or leave the mode unset). Configure
 `AUTHORISER_URL` with the authoriser base URL; Docker Compose defaults it to the
 authoriser service's internal hostname and configured port. The client verifies
 the credential response and checks the requested scope before middleware
-passes the account ID to the log operation. Authoriser failures do not bypass
-authentication.
+passes the account ID and key ID to the log operation. Authoriser failures do
+not bypass authentication.
 
 For local or test use only, set `LOGSERVICE_ENV` to `local` or `test` and
 `LOGSERVICE_AUTH_MODE=mock`. This mock accepts any non-empty API key and assigns
-the fixed account ID `00000000-0000-4000-8000-000000000001`; logservice refuses
-to start with mock authorization in other environments. Do not deploy this
-mode. Other environments require the real authoriser configuration.
+the fixed account ID `00000000-0000-4000-8000-000000000001` and a deterministic
+key ID for each supplied key; logservice refuses to start with mock
+authorization in other environments. Do not deploy this mode. Other
+environments require the real authoriser configuration.
 
 API-key creation and rate limiting are no longer part of logservice. The
 `POST /createAPIKey` endpoint has been removed; key-management operations belong
 in logkeymanager.
+
+### Reading and live streams
+
+| Caller | Route | Result |
+|---|---|---|
+| API key (`read`) | `GET /api/logs` | Paginated logs of the key's stream |
+| API key (`read`) | `GET /api/logs/live` | Live server-sent events for the key's stream |
+| Account JWT | `GET /api/logs/streams/:id` | Paginated logs of an owned stream (read-only) |
+| Account JWT | `GET /api/logs/streams/:id/live` | Live server-sent events for an owned stream |
+
+Account JWTs can only read; writes and deletions always need an API key with the
+matching scope. Logservice verifies JWTs with `JWT_PUBLIC_KEY_PATH`,
+`JWT_ISSUER`, and `JWT_AUDIENCE` (required with the real authoriser; optional in
+local mock mode, where the account routes are then disabled).
+
+Live responses are `text/event-stream`. Each log is an event
+(`event: log`, `data: {"id","key_id","log","created_at"}`) whose `id` is a cursor;
+send it back in `Last-Event-ID` to resume after that log. Without the header, a
+stream starts from the time of connection. Browsers' `EventSource` cannot set
+headers, so clients use `fetch` streaming. Keep-alive comments are sent every
+10 seconds. The stream ends with `event: close` and a `reason` when the access
+token expires (`token_expired`) or the key, stream, or account stops being valid
+(`access_revoked`); rechecks run every 10 seconds. Each account may hold up to 10
+concurrent live streams (HTTP 429 beyond that). Fan-out uses PostgreSQL
+`LISTEN/NOTIFY`, so it works across logservice instances; followers also poll as
+a fallback. Logservice holds one dedicated database connection for the listener.
 
 ### Local load testing
 
@@ -308,7 +367,7 @@ With `LOG_API_KEY` and the HTTPS ingress URL in `LOGSERVICE_URL`, run the Go
 load generator:
 
 ```sh
-LOGSERVICE_URL=https://logging.example.test/logs \
+LOGSERVICE_URL=https://logging.example.test/api/logs \
   go run load_test_logs.go -requests=100000 -rate=10000 -concurrency=200
 ```
 

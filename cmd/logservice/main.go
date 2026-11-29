@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,7 +16,9 @@ import (
 	"logging-service/internal/logservice"
 	"logging-service/internal/logservice/httpapi"
 	"logging-service/internal/postgresstore"
+	"logging-service/internal/tokenhandler"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -53,12 +56,20 @@ func run() error {
 		return fmt.Errorf("connect PostgreSQL: %w", err)
 	}
 	db := postgresstore.New(pool)
-	service := logservice.New(db)
-	router := httpapi.NewRouter(service, authorizer, slog.Default())
+	notifier := postgresstore.NewLogNotifier(pool, slog.Default())
+	go notifier.Run(root)
+	service := logservice.New(db, logservice.WithNotifier(notifier))
+	accountAuth, err := accountAuthOptions(os.Getenv("LOGSERVICE_AUTH_MODE"), db)
+	if err != nil {
+		return err
+	}
+	router := httpapi.NewRouter(service, authorizer, slog.Default(), accountAuth...)
 	server := &http.Server{
 		Addr: ":" + os.Getenv("LOGSERVICE_API_PORT"), Handler: router,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second,
+		// Live log streams end when the process is asked to stop.
+		BaseContext: func(net.Listener) context.Context { return root },
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()
@@ -87,7 +98,28 @@ func (mockAuthorizer) Authorize(_ context.Context, apiKey string, _ authoriser.S
 	if apiKey == "" {
 		return authoriser.Authorization{}, nil
 	}
-	return authoriser.Authorization{Authorized: true, AccountID: mockAccountID}, nil
+	return authoriser.Authorization{
+		Authorized: true,
+		AccountID:  mockAccountID,
+		KeyID:      uuid.NewSHA1(uuid.NameSpaceOID, []byte(apiKey)),
+		StreamID:   uuid.NewSHA1(uuid.NameSpaceOID, []byte("stream:"+apiKey)),
+	}, nil
+}
+
+// accountAuthOptions enables the read-only routes for logged-in accounts. The
+// real authoriser mode requires JWT verification to be configured; the local
+// mock mode only enables the routes when it is.
+func accountAuthOptions(authMode string, accounts tokenhandler.AccountReader) ([]httpapi.RouterOption, error) {
+	keyPath := os.Getenv("JWT_PUBLIC_KEY_PATH")
+	if keyPath == "" && authMode == "mock" {
+		slog.Warn("account log routes are disabled: JWT_PUBLIC_KEY_PATH is not set")
+		return nil, nil
+	}
+	verifier, err := tokenhandler.NewVerifier(keyPath, os.Getenv("JWT_ISSUER"), os.Getenv("JWT_AUDIENCE"))
+	if err != nil {
+		return nil, err
+	}
+	return []httpapi.RouterOption{httpapi.WithAccountAuth(verifier, accounts)}, nil
 }
 
 func configuredAuthorizer(environment, mode, authoriserURL string) (authoriser.Authorizer, error) {

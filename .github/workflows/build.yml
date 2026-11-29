@@ -70,7 +70,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        service: [accountmanager, authoriser, logkeymanager, logservice, tokenhandler, nginx]
+        service: [accountmanager, authoriser, logkeymanager, logservice, tokenhandler, ui, nginx]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -136,7 +136,7 @@ jobs:
           RELEASE_COMMIT: ${{ needs.release.outputs.commit }}
         run: |
           images='{}'
-          for service in accountmanager authoriser logkeymanager logservice nginx tokenhandler; do
+          for service in accountmanager authoriser logkeymanager logservice nginx tokenhandler ui; do
             digest=$(<"$RUNNER_TEMP/digests/$service")
             images=$(jq -c --arg service "$service" --arg digest "$digest" '. + {($service): $digest}' <<<"$images")
           done

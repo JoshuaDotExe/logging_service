@@ -108,7 +108,7 @@ pg_url="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@postgres:5432/$POSTGRES_DB?
 env_line() { printf "%s='%s'\n" "$1" "$2"; }
 {
   env_line IMAGE_REGISTRY "ghcr.io/${GITHUB_REPOSITORY,,}"
-  for service in accountmanager authoriser logkeymanager logservice nginx tokenhandler; do
+  for service in accountmanager authoriser logkeymanager logservice nginx tokenhandler ui; do
     env_line "${service^^}_IMAGE_DIGEST" "$(jq -r --arg service "$service" '.images[$service]' "$IMAGE_MANIFEST")"
   done
   env_line RELEASE_VERSION "$RELEASE_VERSION"

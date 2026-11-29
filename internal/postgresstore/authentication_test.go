@@ -66,7 +66,7 @@ func TestAccountAuthenticationIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	pool := newAPIKeyTestPool(t, ctx)
-	applyTestMigration(t, ctx, pool, "000001_create_logs.up.sql")
+	applyAllTestMigrations(t, ctx, pool)
 	store := New(pool)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	signer, verifier := newAccountTokenKeys(t)
@@ -131,8 +131,24 @@ func TestAccountAuthenticationIntegration(t *testing.T) {
 	if got, err := verifier.Verify(token.AccessToken); err != nil || got != id {
 		t.Fatalf("wrong login subject: %v", err)
 	}
+	var streamID string
+	createStream := func() {
+		req := httptest.NewRequest("POST", "/stream", bytes.NewBufferString(`{"name":"auth test"}`)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token.AccessToken)
+		response := httptest.NewRecorder()
+		keys.ServeHTTP(response, req)
+		var stream struct {
+			ID string `json:"id"`
+		}
+		if response.Code != 201 || json.Unmarshal(response.Body.Bytes(), &stream) != nil || stream.ID == "" {
+			t.Fatalf("login JWT could not create a stream: %d %s", response.Code, response.Body.String())
+		}
+		streamID = stream.ID
+	}
+	createStream()
 	createKey := func() int {
-		req := httptest.NewRequest("POST", "/logkey", bytes.NewBufferString(`{}`)).WithContext(ctx)
+		req := httptest.NewRequest("POST", "/logkey", bytes.NewBufferString(`{"stream_id":"`+streamID+`"}`)).WithContext(ctx)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+token.AccessToken)
 		response := httptest.NewRecorder()
@@ -170,6 +186,11 @@ func TestAccountAuthenticationIntegration(t *testing.T) {
 	}
 	if _, err := store.GetActiveAccount(ctx, other); err != nil {
 		t.Fatal("other account was affected by deletion")
+	}
+	var activeStreams int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM streams WHERE account_id = $1 AND deleted_at IS NULL`, id.String()).
+		Scan(&activeStreams); err != nil || activeStreams != 0 {
+		t.Fatalf("account deletion left %d active streams (%v)", activeStreams, err)
 	}
 	if response := request("GET", "/account", "", token.AccessToken); response.Code != 403 {
 		t.Fatal("deleted account retained management access")

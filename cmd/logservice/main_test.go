@@ -4,7 +4,20 @@ import (
 	"testing"
 
 	"logging-service/internal/authoriser"
+
+	"github.com/google/uuid"
 )
+
+func TestAccountAuthOptionsRequireJWTConfigurationExceptInMockMode(t *testing.T) {
+	t.Setenv("JWT_PUBLIC_KEY_PATH", "")
+	if _, err := accountAuthOptions("", nil); err == nil {
+		t.Fatal("authoriser mode started without JWT verification")
+	}
+	options, err := accountAuthOptions("mock", nil)
+	if err != nil || len(options) != 0 {
+		t.Fatalf("mock mode options = %d, error = %v", len(options), err)
+	}
+}
 
 func TestConfiguredAuthorizerRequiresLocalMockMode(t *testing.T) {
 	tests := []struct {
@@ -33,7 +46,7 @@ func TestConfiguredAuthorizerRequiresLocalMockMode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !result.Authorized || result.AccountID != mockAccountID {
+			if !result.Authorized || result.AccountID != mockAccountID || result.StreamID == uuid.Nil {
 				t.Fatalf("authorization = %+v; want authorized for %q", result, mockAccountID)
 			}
 			result, err = got.Authorize(t.Context(), "", authoriser.ScopeWrite)

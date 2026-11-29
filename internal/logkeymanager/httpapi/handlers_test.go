@@ -38,6 +38,8 @@ func (a authStub) GetActiveAccount(_ context.Context, id uuid.UUID) (tokenhandle
 type storeStub struct {
 	key       logkeymanager.LogKey
 	keys      []logkeymanager.LogKey
+	stream    logkeymanager.Stream
+	streams   []logkeymanager.Stream
 	accountID uuid.UUID
 	id        uuid.UUID
 	calls     int
@@ -56,6 +58,37 @@ func (s *storeStub) GetLogKeysByAccountID(_ context.Context, accountID uuid.UUID
 	s.calls++
 	s.accountID = accountID
 	return s.keys, s.err
+}
+
+func (s *storeStub) GetLogKeysByStreamID(_ context.Context, accountID, streamID uuid.UUID) ([]logkeymanager.LogKey, error) {
+	s.calls++
+	s.accountID, s.id = accountID, streamID
+	return s.keys, s.err
+}
+
+func (s *storeStub) CreateStream(ctx context.Context, stream logkeymanager.Stream) (logkeymanager.Stream, error) {
+	s.calls++
+	stream.ID = uuid.New()
+	s.stream, s.ctx = stream, ctx
+	return stream, s.err
+}
+
+func (s *storeStub) GetStreamsByAccountID(_ context.Context, accountID uuid.UUID) ([]logkeymanager.Stream, error) {
+	s.calls++
+	s.accountID = accountID
+	return s.streams, s.err
+}
+
+func (s *storeStub) GetStream(_ context.Context, accountID, id uuid.UUID) (logkeymanager.Stream, error) {
+	s.calls++
+	s.accountID, s.id = accountID, id
+	return s.stream, s.err
+}
+
+func (s *storeStub) SoftDeleteStream(_ context.Context, accountID, id uuid.UUID) error {
+	s.calls++
+	s.accountID, s.id = accountID, id
+	return s.err
 }
 
 func (s *storeStub) GetLogKeyByID(_ context.Context, id uuid.UUID) (logkeymanager.LogKey, error) {
@@ -84,28 +117,38 @@ func serveRequest(router http.Handler, method, path, body, token string) *httpte
 	return response
 }
 
+const testStreamID = "00000000-0000-4000-8000-0000000000a1"
+
 func TestCreateLogKeyEndpoint(t *testing.T) {
 	accountID := testAccountID
+	withStream := func(fields string) string {
+		return fmt.Sprintf(`{"stream_id":%q%s}`, testStreamID, fields)
+	}
 	for _, tt := range []struct {
 		name       string
 		body       string
 		wantStatus int
 		scopes     []string
 	}{
-		{name: "default scope", body: fmt.Sprintf(`{"account_id":%q}`, accountID), wantStatus: http.StatusCreated, scopes: []string{"write"}},
-		{name: "read scope", body: fmt.Sprintf(`{"account_id":%q,"scopes":["read"]}`, accountID), wantStatus: http.StatusCreated, scopes: []string{"read"}},
-		{name: "write scope", body: fmt.Sprintf(`{"account_id":%q,"scopes":["write"]}`, accountID), wantStatus: http.StatusCreated, scopes: []string{"write"}},
-		{name: "delete scope", body: fmt.Sprintf(`{"account_id":%q,"scopes":["delete"]}`, accountID), wantStatus: http.StatusCreated, scopes: []string{"delete"}},
-		{name: "both scopes", body: fmt.Sprintf(`{"account_id":%q,"scopes":["write","read"]}`, accountID), wantStatus: http.StatusCreated, scopes: []string{"write", "read"}},
-		{name: "all scopes", body: fmt.Sprintf(`{"account_id":%q,"scopes":["write","read","delete"]}`, accountID), wantStatus: http.StatusCreated, scopes: []string{"write", "read", "delete"}},
-		{name: "account derived from token", body: `{}`, wantStatus: http.StatusCreated, scopes: []string{"write"}},
-		{name: "invalid account", body: `{"account_id":"invalid"}`, wantStatus: http.StatusBadRequest},
-		{name: "nil account", body: fmt.Sprintf(`{"account_id":%q}`, uuid.Nil.String()), wantStatus: http.StatusBadRequest},
-		{name: "empty scopes", body: fmt.Sprintf(`{"account_id":%q,"scopes":[]}`, accountID), wantStatus: http.StatusBadRequest},
-		{name: "null scopes", body: fmt.Sprintf(`{"account_id":%q,"scopes":null}`, accountID), wantStatus: http.StatusBadRequest},
-		{name: "non-array scopes", body: fmt.Sprintf(`{"account_id":%q,"scopes":"write"}`, accountID), wantStatus: http.StatusBadRequest},
-		{name: "unknown scope", body: fmt.Sprintf(`{"account_id":%q,"scopes":["admin"]}`, accountID), wantStatus: http.StatusBadRequest},
-		{name: "duplicate scopes", body: fmt.Sprintf(`{"account_id":%q,"scopes":["write","write"]}`, accountID), wantStatus: http.StatusBadRequest},
+		{name: "default scope", body: withStream(fmt.Sprintf(`,"account_id":%q`, accountID)), wantStatus: http.StatusCreated, scopes: []string{"write"}},
+		{name: "read scope", body: withStream(`,"scopes":["read"]`), wantStatus: http.StatusCreated, scopes: []string{"read"}},
+		{name: "write scope", body: withStream(`,"scopes":["write"]`), wantStatus: http.StatusCreated, scopes: []string{"write"}},
+		{name: "delete scope", body: withStream(`,"scopes":["delete"]`), wantStatus: http.StatusCreated, scopes: []string{"delete"}},
+		{name: "both scopes", body: withStream(`,"scopes":["write","read"]`), wantStatus: http.StatusCreated, scopes: []string{"write", "read"}},
+		{name: "all scopes", body: withStream(`,"scopes":["write","read","delete"]`), wantStatus: http.StatusCreated, scopes: []string{"write", "read", "delete"}},
+		{name: "account derived from token", body: withStream(``), wantStatus: http.StatusCreated, scopes: []string{"write"}},
+		{name: "named key", body: withStream(`,"name":"  ci runner  "`), wantStatus: http.StatusCreated, scopes: []string{"write"}},
+		{name: "missing stream", body: `{}`, wantStatus: http.StatusBadRequest},
+		{name: "invalid stream", body: `{"stream_id":"invalid"}`, wantStatus: http.StatusBadRequest},
+		{name: "nil stream", body: fmt.Sprintf(`{"stream_id":%q}`, uuid.Nil.String()), wantStatus: http.StatusBadRequest},
+		{name: "overlong name", body: withStream(`,"name":"` + strings.Repeat("n", 101) + `"`), wantStatus: http.StatusBadRequest},
+		{name: "invalid account", body: withStream(`,"account_id":"invalid"`), wantStatus: http.StatusBadRequest},
+		{name: "nil account", body: withStream(fmt.Sprintf(`,"account_id":%q`, uuid.Nil.String())), wantStatus: http.StatusBadRequest},
+		{name: "empty scopes", body: withStream(`,"scopes":[]`), wantStatus: http.StatusBadRequest},
+		{name: "null scopes", body: withStream(`,"scopes":null`), wantStatus: http.StatusBadRequest},
+		{name: "non-array scopes", body: withStream(`,"scopes":"write"`), wantStatus: http.StatusBadRequest},
+		{name: "unknown scope", body: withStream(`,"scopes":["admin"]`), wantStatus: http.StatusBadRequest},
+		{name: "duplicate scopes", body: withStream(`,"scopes":["write","write"]`), wantStatus: http.StatusBadRequest},
 		{name: "malformed request", body: `{`, wantStatus: http.StatusBadRequest},
 		{name: "oversized request", body: `{"account_id":"` + strings.Repeat("a", 4096) + `"}`, wantStatus: http.StatusBadRequest},
 	} {
@@ -123,8 +166,12 @@ func TestCreateLogKeyEndpoint(t *testing.T) {
 				if err := json.Unmarshal(response.Body.Bytes(), &key); err != nil {
 					t.Fatal(err)
 				}
-				if key.APIKey == "" || key.ID == uuid.Nil || key.AccountID != accountID || !slices.Equal(key.Scopes, tt.scopes) {
+				if key.APIKey == "" || key.ID == uuid.Nil || key.AccountID != accountID ||
+					key.StreamID.String() != testStreamID || !slices.Equal(key.Scopes, tt.scopes) {
 					t.Fatalf("invalid key response: %+v", key.LogKey)
+				}
+				if tt.name == "named key" && key.Name != "ci runner" {
+					t.Fatalf("key name = %q", key.Name)
 				}
 				if _, ok := store.ctx.Deadline(); !ok {
 					t.Fatal("request did not propagate a deadline")
@@ -133,6 +180,15 @@ func TestCreateLogKeyEndpoint(t *testing.T) {
 				t.Fatal("invalid input reached the store")
 			}
 		})
+	}
+}
+
+func TestCreateLogKeyRequiresOwnedActiveStream(t *testing.T) {
+	store := &storeStub{err: logkeymanager.ErrStreamNotFound}
+	response := serveRequest(testRouter(store, testManagementKey), http.MethodPost, "/logkey",
+		fmt.Sprintf(`{"stream_id":%q}`, testStreamID), testManagementKey)
+	if response.Code != http.StatusNotFound || strings.Contains(response.Body.String(), `"api_key"`) {
+		t.Fatalf("status = %d: %s", response.Code, response.Body.String())
 	}
 }
 
@@ -210,7 +266,7 @@ func TestLogKeyEndpointErrors(t *testing.T) {
 		{name: "invalid account ID", method: http.MethodGet, path: "/logkey/account/invalid", wantStatus: http.StatusBadRequest},
 		{name: "key not found", method: http.MethodGet, path: "/logkey/" + id, storeErr: logkeymanager.ErrKeyNotFound, wantStatus: http.StatusNotFound},
 		{name: "delete not found", method: http.MethodDelete, path: "/logkey/" + id, storeErr: logkeymanager.ErrKeyNotFound, wantStatus: http.StatusNotFound},
-		{name: "database error", method: http.MethodPost, path: "/logkey", body: fmt.Sprintf(`{"account_id":%q}`, testAccountID), storeErr: errors.New("private database error"), wantStatus: http.StatusInternalServerError},
+		{name: "database error", method: http.MethodPost, path: "/logkey", body: fmt.Sprintf(`{"account_id":%q,"stream_id":%q}`, testAccountID, testStreamID), storeErr: errors.New("private database error"), wantStatus: http.StatusInternalServerError},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			response := serveRequest(testRouter(&storeStub{err: tt.storeErr}, testManagementKey), tt.method, tt.path, tt.body, testManagementKey)

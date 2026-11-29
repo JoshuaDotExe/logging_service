@@ -30,28 +30,43 @@ func (s credentialReaderStub) GetAPIKeyCredentials(context.Context, string) (aut
 
 type logStoreStub struct {
 	accountID string
+	keyID     uuid.UUID
+	streamID  uuid.UUID
 }
 
 func (s *logStoreStub) WriteLog(_ context.Context, entry logservice.Log) error {
 	s.accountID = entry.AccountID
+	s.keyID = entry.KeyID
+	s.streamID = entry.StreamID
 	return nil
 }
 
-func (s *logStoreStub) ReadLogsPaginated(_ context.Context, identity logservice.Identity, _ int, _ logservice.LogCursor) ([]logservice.Log, error) {
-	s.accountID = identity.AccountID
+func (s *logStoreStub) ReadLogsPaginated(_ context.Context, stream logservice.StreamRef, _ int, _ logservice.LogCursor) ([]logservice.Log, error) {
+	s.accountID = stream.AccountID
+	s.streamID = stream.StreamID
 	return nil, nil
 }
 
-func (*logStoreStub) DeleteLog(context.Context, uuid.UUID, uuid.UUID) error {
+func (*logStoreStub) ReadLogsAfter(context.Context, logservice.StreamRef, logservice.LogCursor, int) ([]logservice.Log, error) {
+	return nil, nil
+}
+
+func (*logStoreStub) StreamActive(context.Context, logservice.StreamRef) (bool, error) {
+	return true, nil
+}
+
+func (*logStoreStub) DeleteLog(context.Context, uuid.UUID, logservice.StreamRef) error {
 	return nil
 }
 
-func (*logStoreStub) DeleteLogsByAccountID(context.Context, uuid.UUID) error {
+func (*logStoreStub) DeleteLogsByStream(context.Context, logservice.StreamRef) error {
 	return nil
 }
 
 func TestLogserviceUsesAuthoriserHTTPService(t *testing.T) {
 	accountID := uuid.NewString()
+	keyID := uuid.New()
+	streamID := uuid.New()
 	for _, tt := range []struct {
 		name       string
 		scopes     []string
@@ -70,7 +85,7 @@ func TestLogserviceUsesAuthoriserHTTPService(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 			reader := credentialReaderStub{
-				credentials: authoriser.Credentials{AccountID: accountID, Scopes: tt.scopes},
+				credentials: authoriser.Credentials{AccountID: accountID, KeyID: keyID, StreamID: streamID, Scopes: tt.scopes},
 				err:         tt.readerErr,
 			}
 			server := httptest.NewServer(authoriserapi.NewRouter(authoriser.NewService(reader), logger))
@@ -82,15 +97,15 @@ func TestLogserviceUsesAuthoriserHTTPService(t *testing.T) {
 
 			if tt.readerErr == nil {
 				key, err := client.VerifyAPIKey(t.Context(), "log_test")
-				if err != nil || key.Key != "log_test" || key.AccountID != accountID ||
-					!slices.Equal(key.Scopes, tt.scopes) {
+				if err != nil || key.Key != "log_test" || key.AccountID != accountID || key.KeyID != keyID ||
+					key.StreamID != streamID || !slices.Equal(key.Scopes, tt.scopes) {
 					t.Fatalf("authoriser verification = %+v, error = %v", key, err)
 				}
 			}
 
 			store := &logStoreStub{}
 			router := logapi.NewRouter(logservice.New(store), client, logger)
-			request := httptest.NewRequest(tt.method, "/logs", strings.NewReader(`{"message":"hello","account_id":"attacker"}`))
+			request := httptest.NewRequest(tt.method, "/logs", strings.NewReader(`{"log":"hello","account_id":"attacker"}`))
 			request.Header.Set("X-API-Key", "log_test")
 			request.Header.Set("Content-Type", "application/json")
 			response := httptest.NewRecorder()
@@ -101,6 +116,13 @@ func TestLogserviceUsesAuthoriserHTTPService(t *testing.T) {
 			if response.Code < 300 {
 				if store.accountID != accountID {
 					t.Fatalf("log operation used account %q, want %q", store.accountID, accountID)
+				}
+				// Reads are scoped to the stream, so only writes record the key.
+				if tt.method == http.MethodPost && store.keyID != keyID {
+					t.Fatalf("log operation used key %q, want %q", store.keyID, keyID)
+				}
+				if store.streamID != streamID {
+					t.Fatalf("log operation used stream %q, want %q", store.streamID, streamID)
 				}
 			} else if store.accountID != "" {
 				t.Fatal("rejected request reached the log store")
@@ -122,6 +144,10 @@ func TestClientRejectsInvalidResponses(t *testing.T) {
 		{name: "different key", status: http.StatusOK, body: `{"api_key":"other","account_id":"account","scopes":[]}`},
 		{name: "missing scopes", status: http.StatusOK, body: `{"api_key":"log_test","account_id":"account"}`},
 		{name: "missing account", status: http.StatusOK, body: `{"api_key":"log_test","scopes":[]}`},
+		{name: "missing key ID", status: http.StatusOK, body: `{"api_key":"log_test","account_id":"account","scopes":[]}`},
+		{name: "nil key ID", status: http.StatusOK, body: `{"api_key":"log_test","account_id":"account","key_id":"00000000-0000-0000-0000-000000000000","stream_id":"11111111-1111-4111-8111-111111111111","scopes":[]}`},
+		{name: "missing stream ID", status: http.StatusOK, body: `{"api_key":"log_test","account_id":"account","key_id":"11111111-1111-4111-8111-111111111111","scopes":[]}`},
+		{name: "nil stream ID", status: http.StatusOK, body: `{"api_key":"log_test","account_id":"account","key_id":"11111111-1111-4111-8111-111111111111","stream_id":"00000000-0000-0000-0000-000000000000","scopes":[]}`},
 		{name: "oversized", status: http.StatusOK, body: strings.Repeat(" ", (1<<20)+1)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

@@ -71,6 +71,10 @@ func TestTokenValidation(t *testing.T) {
 	if err != nil || got != id {
 		t.Fatalf("verify subject = %s, error = %v", got, err)
 	}
+	got, expiry, err := verifier.VerifyWithExpiry(token.AccessToken)
+	if err != nil || got != id || time.Until(expiry) < 14*time.Minute || time.Until(expiry) > Lifetime {
+		t.Fatalf("verify with expiry = %s, %s, error = %v", got, expiry, err)
+	}
 	for _, name := range []string{"expired", "missing expiry", "wrong issuer", "wrong audience", "nil subject", "missing issued at", "future issued at", "future not before", "wrong signature", "wrong algorithm", "malformed"} {
 		t.Run(name, func(t *testing.T) {
 			claims := jwt.RegisteredClaims{
@@ -143,7 +147,8 @@ func TestIssuanceClientAndAccountGate(t *testing.T) {
 	router := gin.New()
 	router.Use(RequestLimits())
 	router.GET("/private", RequireAccount(verifier, accounts, logger), func(c *gin.Context) {
-		c.JSON(200, gin.H{"account_id": CurrentAccount(c).ID.String()})
+		expiry, ok := CurrentTokenExpiry(c)
+		c.JSON(200, gin.H{"account_id": CurrentAccount(c).ID.String(), "expiry_known": ok && time.Until(expiry) > 0})
 	})
 	for _, tc := range []struct {
 		name       string
@@ -169,6 +174,9 @@ func TestIssuanceClientAndAccountGate(t *testing.T) {
 			}
 			if tc.status == 200 && !strings.Contains(response.Body.String(), id.String()) {
 				t.Fatal("authenticated account identity was lost")
+			}
+			if tc.status == 200 && !strings.Contains(response.Body.String(), `"expiry_known":true`) {
+				t.Fatal("token expiry was not exposed to the handler")
 			}
 		})
 	}

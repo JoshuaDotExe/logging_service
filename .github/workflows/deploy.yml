@@ -69,7 +69,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Verify published images are available
         run: |
-          for service in accountmanager authoriser logkeymanager logservice nginx tokenhandler; do
+          for service in accountmanager authoriser logkeymanager logservice nginx tokenhandler ui; do
             digest=$(jq -r --arg service "$service" '.images[$service]' "$RUNNER_TEMP/image-manifest.json")
             docker buildx imagetools inspect "ghcr.io/${GITHUB_REPOSITORY,,}/$service@$digest" >/dev/null
           done
@@ -213,7 +213,7 @@ jobs:
 
       - name: Smoke test
         run: |
-          for path in /health /ping; do
+          for path in /api/health /api/ping /; do
             for _ in $(seq 1 10); do
               if curl -fsS --max-time 10 --resolve "$DOMAIN:443:$DEPLOY_HOST" "https://$DOMAIN$path" -o /dev/null; then
                 echo "https://$DOMAIN$path OK"
@@ -225,15 +225,15 @@ jobs:
             exit 1
           done
           for _ in $(seq 1 10); do
-            if curl -fsS --max-time 10 --resolve "$DOMAIN:443:$DEPLOY_HOST" "https://$DOMAIN/version" |
+            if curl -fsS --max-time 10 --resolve "$DOMAIN:443:$DEPLOY_HOST" "https://$DOMAIN/api/version" |
               jq -e --arg version "$RELEASE_VERSION" --arg commit "$RELEASE_COMMIT" \
                 '.version == $version and .commit == $commit' >/dev/null; then
-              echo "https://$DOMAIN/version matches $RELEASE_VERSION ($RELEASE_COMMIT)"
+              echo "https://$DOMAIN/api/version matches $RELEASE_VERSION ($RELEASE_COMMIT)"
               exit 0
             fi
             sleep 6
           done
-          echo "::error::https://$DOMAIN/version did not match the selected release"
+          echo "::error::https://$DOMAIN/api/version did not match the selected release"
           exit 1
 
       - name: Close SSH and remove credentials
