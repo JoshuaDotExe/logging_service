@@ -62,14 +62,7 @@ func applyTestMigration(t *testing.T, ctx context.Context, pool *pgxpool.Pool, n
 
 func applyAllTestMigrations(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 	t.Helper()
-	for _, migration := range []string{
-		"000001_create_logs.up.sql",
-		"000002_rename_logs_message_to_log.up.sql",
-		"000003_scope_logs_by_api_key.up.sql",
-		"000004_create_streams.up.sql",
-	} {
-		applyTestMigration(t, ctx, pool, migration)
-	}
+	applyTestMigration(t, ctx, pool, "000001_create_logs.up.sql")
 }
 
 func insertTestStream(t *testing.T, ctx context.Context, pool *pgxpool.Pool, accountID string) uuid.UUID {

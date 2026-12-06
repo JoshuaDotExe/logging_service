@@ -1,5 +1,0 @@
-BEGIN;
-
-ALTER TABLE logs RENAME COLUMN log TO message;
-
-COMMIT;
