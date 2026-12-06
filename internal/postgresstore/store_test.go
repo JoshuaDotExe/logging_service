@@ -225,7 +225,8 @@ func TestStoreIntegration(t *testing.T) {
 	var remainingTables int
 	if err := testPool.QueryRow(ctx,
 		`SELECT count(*) FROM information_schema.tables
-		 WHERE table_schema = $1 AND table_name IN ('logs', 'api_keys')`,
+		 WHERE table_schema = $1
+		   AND table_name IN ('accounts', 'api_keys', 'logs', 'streams')`,
 		schemaName,
 	).Scan(&remainingTables); err != nil {
 		t.Fatal(err)
@@ -234,18 +235,6 @@ func TestStoreIntegration(t *testing.T) {
 		t.Fatal("down migration left application tables behind")
 	}
 	apply("000001_create_logs.up.sql")
-	apply("000002_rename_logs_message_to_log.up.sql")
-	apply("000003_scope_logs_by_api_key.up.sql")
-	apply("000004_create_streams.up.sql")
-	apply("000004_create_streams.down.sql")
-	var streamTables int
-	if err := testPool.QueryRow(ctx,
-		`SELECT count(*) FROM information_schema.tables WHERE table_schema = $1 AND table_name = 'streams'`,
-		schemaName,
-	).Scan(&streamTables); err != nil || streamTables != 0 {
-		t.Fatalf("stream down migration left the table behind: %d, %v", streamTables, err)
-	}
-	apply("000004_create_streams.up.sql")
 	store := New(testPool)
 	streamID := insertTestStream(t, ctx, testPool, "account")
 
